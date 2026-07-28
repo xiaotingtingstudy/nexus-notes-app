@@ -1,0 +1,60 @@
+{
+  "name": "nexus-notes",
+  "version": "1.0.0",
+  "description": "NexusNotes - 科幻风格笔记与知识库桌面应用",
+  "main": "src/main/main.js",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "electron:install": "npm install --save-dev electron@31.0.0 electron-builder@24.13.3 concurrently@8.2.2 wait-on@7.2.0",
+    "electron:dev": "concurrently \"vite\" \"wait-on http://localhost:5173 && electron .\"",
+    "electron:build": "vite build && electron-builder",
+    "electron:build:portable": "vite build && electron-builder --win portable",
+    "electron:build:nsis": "vite build && electron-builder --win nsis",
+    "electron:build:dir": "vite build && electron-builder --win --dir",
+    "start": "electron ."
+  },
+  "dependencies": {
+    "epubjs": "^0.3.93",
+    "iconv-lite": "^0.7.3",
+    "jschardet": "^3.1.4",
+    "marked": "^18.0.7",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "react-router-dom": "^6.26.0",
+    "turndown": "^7.2.4",
+    "uuid": "^10.0.0",
+    "zustand": "^4.5.4"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-react": "^4.3.1",
+    "concurrently": "^8.2.2",
+    "electron": "^31.0.0",
+    "electron-builder": "^24.13.3",
+    "vite": "^5.4.0",
+    "wait-on": "^7.2.0"
+  },
+  "build": {
+    "appId": "com.nexus-notes.app",
+    "productName": "NexusNotes",
+    "directories": {
+      "output": "dist-build-v5"
+    },
+    "win": {
+      "target": "nsis",
+      "icon": "public/icon.png"
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "perMachine": false,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "NexusNotes"
+    },
+    "files": [
+      "dist/**/*",
+      "src/main/**/*"
+    ]
+  }
+}
