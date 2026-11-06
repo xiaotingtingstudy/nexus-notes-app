@@ -1,6 +1,6 @@
 /**
- * 小说解析器集合
- * 从 Vue 小说阅读器项目移植，适配 React + Electron 渲染进程环境
+ * 书籍解析器集合
+ * 从 Vue 阅读器项目移植，适配 React + Electron 渲染进程环境
  *
  * 包含：TXT / EPUB / MOBI 三种格式的解析
  * 所有函数返回统一格式: { title, author, chapters: [{ title, content }] }
@@ -13,7 +13,7 @@ const TITLE_PATTERN = /^(《.*》|【.*】|「.*」)/
 const AUTHOR_PATTERN = /^[作著]者[\s：:]*(.+)/
 
 /**
- * 解析 TXT 格式小说
+ * 解析 TXT 格式书籍
  * @param {string} content - 文件文本内容
  * @returns {Promise<{ title: string, author: string, chapters: Array<{ title: string, content: string }> }>}
  */
@@ -101,7 +101,7 @@ export async function parseTxt(content) {
 // ===== EPUB 解析器 =====
 
 /**
- * 解析 EPUB 格式小说
+ * 解析 EPUB 格式书籍
  * 依赖 epubjs 库: npm install epubjs
  * 通过 file:// 协议加载本地 EPUB 文件
  * @param {string} filePath - 本地文件的绝对路径
@@ -250,7 +250,7 @@ function getSectionTitle(spineItem, section) {
 // ===== MOBI 解析器 =====
 
 /**
- * 解析 MOBI 格式小说
+ * 解析 MOBI 格式书籍
  * 通过 Electron IPC 读取文件内容
  * @param {string} filePath - 本地文件的绝对路径
  * @returns {Promise<{ title: string, author: string, chapters: Array<{ title: string, content: string }> }>}

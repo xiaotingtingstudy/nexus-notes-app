@@ -1,4 +1,5 @@
 import { create } from 'zustand'
+import { normalizeReaderSettings, READER_PARCHMENT_THEME } from '../lib/novelUtils'
 
 /**
  * novelStore - Zustand 状态管理
@@ -55,7 +56,7 @@ async function saveData(key, data) {
     try {
       localStorage.setItem('novel_' + key, JSON.stringify(data))
     } catch (e) {
-      // 配额超限（QuotaExceededError）时尝试清理旧的小说章节数据
+      // 配额超限（QuotaExceededError）时尝试清理旧的阅读章节数据
       console.warn(`[novelStore] localStorage 保存 ${key} 失败:`, e)
       if (e && (e.name === 'QuotaExceededError' || e.code === 22)) {
         console.warn('[novelStore] localStorage 配额超限，尝试清理章节数据后重试')
@@ -179,6 +180,12 @@ const defaultReaderSettings = {
   textColor: '#a9b7c6',
   lineHeight: 1.6,
   pageMode: 'scroll', // 'scroll' | 'single' | 'double'
+  pageEffect: 'book', // 'book' | 'slide' | 'vertical' | 'none'，仅单页/双页生效
+  autoPageEnabled: false,
+  autoPageInterval: 30, // 秒/页
+  pageMargin: 20,
+  paragraphSpacing: 20,
+  brightness: 100, // 30-100，100 为原始亮度
   themeId: 'darcula',
   codeMode: false,
   bossMode: false,
@@ -186,7 +193,7 @@ const defaultReaderSettings = {
   starfieldMode: false, // 星空背景模式
 }
 
-// ===== 主题预设（4 个完整主题） =====
+// ===== 主题预设（5 个完整主题，含羊皮纸） =====
 const defaultThemes = [
   {
     id: 'light',
@@ -231,6 +238,17 @@ const defaultThemes = [
     keywordColor: '#fb4934',
     stringColor: '#b8bb26',
     numberColor: '#d3869b',
+  },
+  {
+    // 羊皮纸属于基础层主题：选择它会同时写入纸色与深褐文字色
+    id: 'parchment',
+    name: '羊皮纸',
+    ...READER_PARCHMENT_THEME,
+    syntaxColor: '#3E2C1C',
+    commentColor: '#6b5540',
+    keywordColor: '#7a3b12',
+    stringColor: '#4b5d2a',
+    numberColor: '#5a3d8a',
   },
 ]
 
@@ -341,9 +359,13 @@ const useNovelStore = create(
       return state.books.find(b => b.id === state.selectedBookId) || null
     },
     getSortedBooks: () => {
-      return [...get().books].sort(
-        (a, b) => new Date(b.addedAt) - new Date(a.addedAt)
-      )
+      return [...get().books].sort((a, b) => {
+        const ta = a.lastReadAt ? new Date(a.lastReadAt).getTime() : 0
+        const tb = b.lastReadAt ? new Date(b.lastReadAt).getTime() : 0
+        if (ta !== tb) return tb - ta
+        // 都未阅读时按添加时间降序
+        return new Date(b.addedAt) - new Date(a.addedAt)
+      })
     },
 
     addBook: async (filePathOrFile) => {
@@ -512,12 +534,12 @@ const useNovelStore = create(
             }
             title = parsed.title || fallbackTitle(/\.epub$/i)
             author = parsed.author || '未知作者'
-            synopsis = 'EPUB 格式小说'
+            synopsis = 'EPUB 格式书籍'
             chapters = parsed.chapters || []
           } catch (e) {
             console.warn('[novelStore] EPUB 解析失败:', e)
             title = fallbackTitle(/\.epub$/i)
-            synopsis = 'EPUB 格式小说（解析失败）'
+            synopsis = 'EPUB 格式书籍（解析失败）'
           }
         } else if (ext === 'mobi') {
           format = 'MOBI'
@@ -533,12 +555,12 @@ const useNovelStore = create(
             }
             title = (parsed.title && parsed.title !== '未知书名') ? parsed.title : fallbackTitle(/\.mobi$/i)
             author = (parsed.author && parsed.author !== '未知作者') ? parsed.author : '未知作者'
-            synopsis = 'MOBI 格式小说'
+            synopsis = 'MOBI 格式书籍'
             chapters = parsed.chapters || []
           } catch (e) {
             console.warn('[novelStore] MOBI 解析失败:', e)
             title = fallbackTitle(/\.mobi$/i)
-            synopsis = 'MOBI 格式小说（解析失败）'
+            synopsis = 'MOBI 格式书籍（解析失败）'
           }
         } else {
           // TXT 或其他文本格式
@@ -555,7 +577,7 @@ const useNovelStore = create(
                 author = (indexResult.bookAuthor && indexResult.bookAuthor !== '未知作者')
                   ? indexResult.bookAuthor
                   : '未知作者'
-                synopsis = 'TXT 格式小说（按需加载）'
+                synopsis = 'TXT 格式书籍（按需加载）'
 
                 // 章节索引存入 book 对象（轻量数据，每条只含 title + start + end）
                 chapters = indexResult.chapters || []
@@ -578,7 +600,7 @@ const useNovelStore = create(
               const parsed = await parseTxt(content)
               title = (parsed.title && parsed.title !== '未知书名') ? parsed.title : fallbackTitle(/\.(txt|text)$/i)
               author = (parsed.author && parsed.author !== '未知作者') ? parsed.author : '未知作者'
-              synopsis = 'TXT 格式小说'
+              synopsis = 'TXT 格式书籍'
               chapters = parsed.chapters || []
             }
           } catch (e) {
@@ -801,7 +823,8 @@ const useNovelStore = create(
 
     updateReaderSettings: (partial) => {
       set(state => ({
-        readerSettings: { ...state.readerSettings, ...partial },
+        // 统一做一次兜底，防止旧数据或异常值把阅读器带进非法状态
+        readerSettings: normalizeReaderSettings({ ...state.readerSettings, ...partial }),
       }))
       get()._saveSettings()
     },
@@ -850,9 +873,11 @@ const useNovelStore = create(
             }))
           : []
 
-        const readerSettings = settingsData
-          ? { ...defaultReaderSettings, ...settingsData }
-          : { ...defaultReaderSettings }
+        const readerSettings = normalizeReaderSettings(
+          settingsData
+            ? { ...defaultReaderSettings, ...settingsData }
+            : { ...defaultReaderSettings }
+        )
 
         set({
           books,

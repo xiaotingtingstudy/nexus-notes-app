@@ -1,12 +1,21 @@
 import React from 'react'
 import { NavLink } from 'react-router-dom'
+import usePetStore from '../store/petStore'
 import QuickNote from './QuickNote.jsx'
+
+// 宠物显示模式：显示 / 隐藏（只收起）/ 关闭（停止渲染与定时器）
+const PET_MODE_OPTIONS = [
+  { value: 'visible', label: '显示' },
+  { value: 'hidden', label: '隐藏' },
+  { value: 'closed', label: '关闭' },
+]
+const PET_MODE_LABELS = { visible: '显示', hidden: '隐藏', closed: '关闭' }
 
 const navItems = [
   { path: '/', label: '仪表盘', icon: DashboardIcon },
   { path: '/editor', label: '编辑器', icon: EditorIcon },
   { path: '/knowledge', label: '知识库', icon: KnowledgeIcon },
-  { path: '/novel-shelf', label: '小说', icon: NovelIcon },
+  { path: '/novel-shelf', label: '阅读', icon: NovelIcon },
   { path: '/todos', label: '待办任务', icon: TodoIcon },
   { path: '/pomodoro', label: '番茄钟', icon: PomodoroIcon },
   { path: '/favorites', label: '收藏', icon: StarIcon },
@@ -15,6 +24,9 @@ const navItems = [
 
 export default function Sidebar({ collapsed, onToggle }) {
   const [showQuickNote, setShowQuickNote] = React.useState(false)
+  const petMode = usePetStore(s => s.displayMode) || 'visible'
+  const setPetDisplayMode = usePetStore(s => s.setDisplayMode)
+  const nextPetMode = PET_MODE_OPTIONS[(PET_MODE_OPTIONS.findIndex(o => o.value === petMode) + 1) % PET_MODE_OPTIONS.length].value
   const w = collapsed ? 56 : 220
   return (
     <React.Fragment>
@@ -128,6 +140,51 @@ export default function Sidebar({ collapsed, onToggle }) {
           </button>
         </div>
       )}
+
+      {/* 宠物显示控制（隐藏/关闭后仍可从这里恢复） */}
+      <div style={{
+        padding: collapsed ? '8px 0' : '10px 20px',
+        borderTop: '1px solid var(--border)',
+        display: 'flex', flexDirection: 'column', gap: 6,
+        alignItems: collapsed ? 'center' : 'stretch',
+      }}>
+        {collapsed ? (
+          <button
+            onClick={() => setPetDisplayMode(nextPetMode)}
+            title={`宠物：${PET_MODE_LABELS[petMode]}（点击切换为${PET_MODE_LABELS[nextPetMode]}）`}
+            style={{
+              width: 32, height: 26, padding: 0, cursor: 'pointer',
+              background: 'var(--muted)', color: petMode === 'visible' ? 'var(--primary)' : 'var(--muted-fg)',
+              border: '1px solid var(--border)', borderRadius: 4, fontSize: 11,
+              fontFamily: "'Rajdhani',sans-serif",
+            }}
+          >
+            宠
+          </button>
+        ) : (
+          <React.Fragment>
+            <div style={{ fontSize: 11, color: 'var(--muted-fg)' }}>神兽宠物</div>
+            <div style={{ display: 'flex', gap: 4 }}>
+              {PET_MODE_OPTIONS.map(option => (
+                <button
+                  key={option.value}
+                  onClick={() => setPetDisplayMode(option.value)}
+                  style={{
+                    flex: 1, padding: '3px 0', cursor: 'pointer', fontSize: 11,
+                    fontFamily: "'Rajdhani',sans-serif",
+                    background: petMode === option.value ? 'rgba(0,240,255,0.10)' : 'var(--muted)',
+                    color: petMode === option.value ? 'var(--primary)' : 'var(--muted-fg)',
+                    border: '1px solid ' + (petMode === option.value ? 'var(--primary)' : 'var(--border)'),
+                    borderRadius: 4,
+                  }}
+                >
+                  {option.label}
+                </button>
+              ))}
+            </div>
+          </React.Fragment>
+        )}
+      </div>
 
       {/* 用户信息 */}
       <div style={{

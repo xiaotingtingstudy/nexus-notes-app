@@ -21,12 +21,12 @@ contextBridge.exposeInMainWorld('electronAPI', {
   // 文件导出
   exportFile: (filename, content) => ipcRenderer.invoke('export-file', filename, content),
 
-  // 文件选择对话框（用于小说导入）
+  // 文件选择对话框（用于书籍导入）
   file: {
     selectFiles: (options) => ipcRenderer.invoke('select-files', options),
   },
 
-  // ===== 小说阅读器专用 API（兼容用户原始 Vue 项目） =====
+  // ===== 阅读器专用 API（兼容用户原始 Vue 项目） =====
   novel: {
     selectFiles: (extensions) => ipcRenderer.invoke('novel-select-files', extensions),
     readFile: (filePath) => ipcRenderer.invoke('novel-read-file', filePath),
@@ -35,5 +35,14 @@ contextBridge.exposeInMainWorld('electronAPI', {
     // 按需分章加载 API
     buildIndex: (filePath) => ipcRenderer.invoke('novel-build-index', filePath),
     readChapter: (filePath, start, end, encoding) => ipcRenderer.invoke('novel-read-chapter', filePath, start, end, encoding),
+    // 复制整章（保留 HTML 排版）
+    copyChapter: (payload) => ipcRenderer.invoke('novel-copy-chapter', payload),
+  },
+
+  // 网页阅读：独立窗口 + 独立会话，仅打开官方网页版（不抓取/不下载）
+  webReader: {
+    open: (url) => ipcRenderer.invoke('web-reader-open', url),
+    close: () => ipcRenderer.invoke('web-reader-close'),
+    status: () => ipcRenderer.invoke('web-reader-status'),
   },
 })

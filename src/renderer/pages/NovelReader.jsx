@@ -2,26 +2,77 @@ import React, { useState, useMemo, useCallback, useRef, useEffect } from 'react'
 import { useParams, useNavigate } from 'react-router-dom'
 import useNovelStore from '../store/novelStore'
 import { parseTxt, parseEpub, parseMobi } from '../lib/novelParsers'
+import {
+  resolveReaderAppearance,
+  normalizePageMode,
+  normalizePageEffect,
+  READER_PARCHMENT_THEME,
+  clampReaderNumber,
+} from '../lib/novelUtils'
 
-// ===== 颜色工具函数 =====
-function hexToRgb(hex) {
-  const result = /^#?([a-f\d]{2})([a-f\d]{2})([a-f\d]{2})$/i.exec(hex)
-  return result
-    ? { r: parseInt(result[1], 16), g: parseInt(result[2], 16), b: parseInt(result[3], 16) }
-    : { r: 36, g: 36, b: 36 }
+// 阅读模式与翻页动效是两个独立维度：
+// pageMode 决定内容组织方式，pageEffect 决定单页/双页时的过场动画
+const PAGE_EFFECT_OPTIONS = [
+  { value: 'book', label: '仿真翻书' },
+  { value: 'slide', label: '横向滑动' },
+  { value: 'vertical', label: '上下滑动' },
+  { value: 'none', label: '无动效' },
+]
+
+// 按剩余字数估算阅读时间（中文约 400 字/分钟）
+const CHARS_PER_MINUTE = 400
+
+function formatRemainingTime(totalChars) {
+  if (!totalChars || totalChars <= 0) return '已读完'
+  const minutes = Math.max(1, Math.round(totalChars / CHARS_PER_MINUTE))
+  if (minutes < 60) return `剩余约 ${minutes} 分钟`
+  const h = Math.floor(minutes / 60)
+  const m = minutes % 60
+  return m > 0 ? `剩余约 ${h} 小时 ${m} 分` : `剩余约 ${h} 小时`
 }
 
-function getLuminance(r, g, b) {
-  const a = [r, g, b].map(v => {
-    v /= 255
-    return v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4)
-  })
-  return a[0] * 0.2126 + a[1] * 0.7152 + a[2] * 0.0722
+function computeTotalProgress(chapterIndex, page, pageCount, chapterCount) {
+  if (chapterCount <= 0) return 0
+  const chapterProgress = chapterCount === 1 ? 0 : chapterIndex / (chapterCount - 1)
+  const pageProgress = pageCount <= 1 ? 0 : page / Math.max(1, pageCount - 1)
+  const chapterWeight = 1 / chapterCount
+  return Math.min(100, Math.max(0, (chapterProgress + pageProgress * chapterWeight) * 100))
 }
 
-function isDarkColor(hex) {
-  const rgb = hexToRgb(hex)
-  return getLuminance(rgb.r, rgb.g, rgb.b) < 0.5
+// ===== 复制辅助函数 =====
+function escapeHtml(value) {
+  return String(value)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+}
+
+// 浏览器环境降级方案：用可编辑容器的选区执行复制，保留 HTML 排版
+function copyRichTextFallback(bodyHtml) {
+  const container = document.createElement('div')
+  container.contentEditable = 'true'
+  container.style.position = 'fixed'
+  container.style.left = '-9999px'
+  container.style.top = '0'
+  container.style.opacity = '0'
+  container.innerHTML = bodyHtml
+  document.body.appendChild(container)
+
+  const range = document.createRange()
+  range.selectNodeContents(container)
+  const selection = window.getSelection()
+  selection.removeAllRanges()
+  selection.addRange(range)
+
+  let ok = false
+  try {
+    ok = document.execCommand('copy')
+  } finally {
+    selection.removeAllRanges()
+    document.body.removeChild(container)
+  }
+  return ok
 }
 
 // ===== 代码高亮关键词 =====
@@ -48,6 +99,46 @@ function highlightCode(text) {
 
 function generateLineNumbers(count) {
   return Array.from({ length: count }, (_, i) => i + 1)
+}
+
+// ===== 羊皮纸纹理 =====
+// 渐变层负责色斑/折痕/暗角，SVG feTurbulence 负责细纤维与低频色斑；
+// 两层都是静态绘制，滚动正文时不会触发重绘。
+function ParchmentTexture() {
+  return (
+    <>
+      <div className="reader-parchment-texture" aria-hidden="true" />
+      <svg
+        className="reader-parchment-noise"
+        viewBox="0 0 1000 1000"
+        preserveAspectRatio="none"
+        aria-hidden="true"
+        focusable="false"
+      >
+        <defs>
+          <filter id="parchmentFiber" x="0" y="0" width="100%" height="100%">
+            <feTurbulence type="fractalNoise" baseFrequency="0.85" numOctaves="4" seed="11" stitchTiles="stitch" />
+            <feColorMatrix type="saturate" values="0" />
+            <feComponentTransfer>
+              <feFuncA type="linear" slope="0.18" intercept="0" />
+            </feComponentTransfer>
+          </filter>
+          <filter id="parchmentMottle" x="0" y="0" width="100%" height="100%">
+            <feTurbulence type="fractalNoise" baseFrequency="0.012 0.02" numOctaves="5" seed="7" stitchTiles="stitch" />
+            <feColorMatrix
+              type="matrix"
+              values="0.62 0 0 0 0.30
+                      0.55 0 0 0 0.20
+                      0.40 0 0 0 0.08
+                      0    0 0 0.34 0"
+            />
+          </filter>
+        </defs>
+        <rect width="100%" height="100%" filter="url(#parchmentFiber)" opacity="0.36" />
+        <rect width="100%" height="100%" filter="url(#parchmentMottle)" opacity="0.32" />
+      </svg>
+    </>
+  )
 }
 
 function formatBookmarkTime(ts) {
@@ -110,11 +201,24 @@ export default function NovelReader() {
   const [localFontSize, setLocalFontSize] = useState(readerSettings.fontSize)
   const [localLineHeight, setLocalLineHeight] = useState(readerSettings.lineHeight)
   const [localFontFamily, setLocalFontFamily] = useState(readerSettings.fontFamily)
-  const [localPageMode, setLocalPageMode] = useState(readerSettings.pageMode)
+  const [localPageMode, setLocalPageMode] = useState(normalizePageMode(readerSettings.pageMode))
+  const [localPageEffect, setLocalPageEffect] = useState(normalizePageEffect(readerSettings.pageEffect))
   const [localThemeId, setLocalThemeId] = useState(readerSettings.themeId)
   const [localCodeMode, setLocalCodeMode] = useState(readerSettings.codeMode || false)
   const [localEyeCareMode, setLocalEyeCareMode] = useState(readerSettings.eyeCareMode || false)
   const [localStarfieldMode, setLocalStarfieldMode] = useState(readerSettings.starfieldMode || false)
+  const [localPageMargin, setLocalPageMargin] = useState(clampReaderNumber(readerSettings.pageMargin, 0, 80, 20))
+  const [localParagraphSpacing, setLocalParagraphSpacing] = useState(clampReaderNumber(readerSettings.paragraphSpacing, 0, 40, 20))
+  const [localBrightness, setLocalBrightness] = useState(clampReaderNumber(readerSettings.brightness, 30, 100, 100))
+  const [localAutoPageEnabled, setLocalAutoPageEnabled] = useState(!!readerSettings.autoPageEnabled)
+  const [localAutoPageInterval, setLocalAutoPageInterval] = useState(clampReaderNumber(readerSettings.autoPageInterval, 5, 120, 30))
+  const [copyStatus, setCopyStatus] = useState('idle') // idle | success | error
+  const [scrollRatio, setScrollRatio] = useState(0)
+  const [pageFx, setPageFx] = useState(null) // 翻页动效：{ direction, layer, pages }
+  const [autoCountdown, setAutoCountdown] = useState(0)
+  const [autoPulse, setAutoPulse] = useState(0)
+  const [autoNotice, setAutoNotice] = useState('')
+  const [isWindowActive, setIsWindowActive] = useState(true)
 
   // Refs
   const contentRef = useRef(null)
@@ -123,8 +227,23 @@ export default function NovelReader() {
   const readingAreaRef = useRef(null)
   const starfieldCanvasRef = useRef(null)
   const hideTimerRef = useRef(null)
+  const copyTimerRef = useRef(null)
+  const fxTimerRef = useRef(null)
+  const autoNoticeTimerRef = useRef(null)
+  const autoScrollingRef = useRef(false)
+  const touchStartRef = useRef(null)
+  const suppressClickRef = useRef(false)
+  const suppressClickTimerRef = useRef(null)
   const linesPerPageRef = useRef(20)
   const [linesPerPage, setLinesPerPage] = useState(20)
+
+  // 清理各类定时器
+  useEffect(() => () => {
+    if (copyTimerRef.current) clearTimeout(copyTimerRef.current)
+    if (fxTimerRef.current) clearTimeout(fxTimerRef.current)
+    if (autoNoticeTimerRef.current) clearTimeout(autoNoticeTimerRef.current)
+    if (suppressClickTimerRef.current) clearTimeout(suppressClickTimerRef.current)
+  }, [])
 
   // ===== 书签 =====
   const bookmarks = useMemo(() => (book ? getBookmarksByBook(book.id) : []), [book, getBookmarksByBook, store.bookmarks])
@@ -168,9 +287,12 @@ export default function NovelReader() {
     const pages = []
     let pageContent = []
     let lineCount = 0
+    // 段落间距会占用页面高度，分页估算时换算成等效行数，避免文字溢出页面
+    const lineUnit = Math.max(1, localFontSize * localLineHeight)
+    const spacingLines = localParagraphSpacing > 0 ? Math.ceil(localParagraphSpacing / lineUnit) : 0
 
     currentContent.forEach(paragraph => {
-      const paragraphLines = Math.ceil(paragraph.length / 40)
+      const paragraphLines = Math.ceil(paragraph.length / 40) + spacingLines
       if (lineCount + paragraphLines > lp && pageContent.length > 0) {
         pages.push(pageContent)
         pageContent = []
@@ -182,7 +304,7 @@ export default function NovelReader() {
 
     if (pageContent.length > 0) pages.push(pageContent)
     return pages.length > 0 ? pages : [currentContent]
-  }, [currentContent, pageMode, linesPerPage])
+  }, [currentContent, pageMode, linesPerPage, localFontSize, localLineHeight, localParagraphSpacing])
 
   const currentPageCount = paginatedContent.length
 
@@ -199,13 +321,23 @@ export default function NovelReader() {
     return nextIdx < pages.length ? pages[nextIdx] : []
   }, [paginatedContent, currentPage])
 
-  const totalProgress = useMemo(() => {
-    if (chapters.length === 0) return 0
-    const chapterProgress = currentChapterIndex / (chapters.length - 1)
-    const pageProgress = currentPage / Math.max(1, currentPageCount - 1)
-    const chapterWeight = 1 / chapters.length
-    return (chapterProgress + pageProgress * chapterWeight) * 100
-  }, [chapters.length, currentChapterIndex, currentPage, currentPageCount])
+  const totalProgress = useMemo(
+    () => computeTotalProgress(currentChapterIndex, currentPage, currentPageCount, chapters.length),
+    [chapters.length, currentChapterIndex, currentPage, currentPageCount]
+  )
+
+  // 剩余时间估算：当前章剩余字数 + 后续章节按当前章字数估算
+  const remainingText = useMemo(() => {
+    const chapterChars = currentContent.reduce((sum, para) => sum + para.length, 0)
+    if (!chapterChars) return ''
+    const consumed = pageMode === 'scroll'
+      ? scrollRatio
+      : (currentPageCount <= 1 ? 0 : currentPage / currentPageCount)
+    const currentRemaining = chapterChars * Math.max(0, 1 - consumed)
+    const avgChapterChars = chapterChars
+    const futureChars = avgChapterChars * Math.max(0, chapters.length - currentChapterIndex - 1)
+    return formatRemainingTime(currentRemaining + futureChars)
+  }, [currentContent, pageMode, scrollRatio, currentPage, currentPageCount, chapters.length, currentChapterIndex])
 
   const filteredChapters = useMemo(() => {
     if (!tocSearchQuery.trim()) return chapters
@@ -213,9 +345,28 @@ export default function NovelReader() {
     return chapters.filter(ch => ch.title.toLowerCase().includes(q))
   }, [chapters, tocSearchQuery])
 
-  // ===== 亮暗自适应 =====
-  const bgColor = codeMode ? '#242424' : readerSettings.backgroundColor
-  const isBgDark = isDarkColor(bgColor)
+  // ===== 统一外观解析 =====
+  // 优先级：代码伪装 > 星空背景 > 护眼模式 > 主题/自定义背景色
+  const appearance = useMemo(
+    () => resolveReaderAppearance({ ...readerSettings, codeMode }),
+    [readerSettings, codeMode]
+  )
+  const isBgDark = appearance.isDark
+  // 羊皮纸只在基础层生效：高优先级模式开启时不渲染纹理，避免叠加覆盖
+  // 颜色统一小写比较：normalizeHexColor 会把 #E8D9B5 规范成 #e8d9b5
+  const isParchment =
+    appearance.mode === 'base' &&
+    appearance.themeId === 'parchment' &&
+    appearance.backgroundColor.toLowerCase() === READER_PARCHMENT_THEME.backgroundColor.toLowerCase()
+  const appearanceLabel = appearance.mode === 'codeMode'
+    ? '代码伪装'
+    : appearance.mode === 'starfield'
+      ? '星空背景'
+      : appearance.mode === 'eyeCare'
+        ? '护眼模式'
+        : isParchment
+          ? '羊皮纸主题'
+          : '主题/自定义背景'
 
   const uiVars = useMemo(() => {
     const btnBg = isBgDark ? '#4a4d51' : '#e0e0e0'
@@ -230,12 +381,12 @@ export default function NovelReader() {
     const navBtnHover = isBgDark ? '#4a4a4a' : '#d5d5d5'
 
     return {
-      bgColor: codeMode ? '#242424' : readerSettings.backgroundColor,
-      textColor: codeMode ? '#a9b7c6' : readerSettings.textColor,
+      bgColor: appearance.backgroundColor,
+      textColor: appearance.textColor,
       btnBg, btnText, headerBorder, sidebarBg, sidebarBorder,
       activeColor, navBtnBg, navBtnBorder, navBtnText, navBtnHover,
     }
-  }, [isBgDark, codeMode, readerSettings.backgroundColor, readerSettings.textColor])
+  }, [isBgDark, appearance.backgroundColor, appearance.textColor])
 
   // ===== 加载书籍章节列表 =====
   // 按需加载模式：章节列表是轻量索引，内容按 currentChapterIndex 实时加载
@@ -339,29 +490,37 @@ export default function NovelReader() {
     setLocalFontSize(readerSettings.fontSize)
     setLocalLineHeight(readerSettings.lineHeight)
     setLocalFontFamily(readerSettings.fontFamily)
-    setLocalPageMode(readerSettings.pageMode)
+    setLocalPageMode(normalizePageMode(readerSettings.pageMode))
+    setLocalPageEffect(normalizePageEffect(readerSettings.pageEffect))
     setLocalThemeId(readerSettings.themeId)
     setLocalCodeMode(readerSettings.codeMode || false)
     setLocalEyeCareMode(readerSettings.eyeCareMode || false)
     setLocalStarfieldMode(readerSettings.starfieldMode || false)
+    setLocalPageMargin(clampReaderNumber(readerSettings.pageMargin, 0, 80, 20))
+    setLocalParagraphSpacing(clampReaderNumber(readerSettings.paragraphSpacing, 0, 40, 20))
+    setLocalBrightness(clampReaderNumber(readerSettings.brightness, 30, 100, 100))
+    setLocalAutoPageEnabled(!!readerSettings.autoPageEnabled)
+    setLocalAutoPageInterval(clampReaderNumber(readerSettings.autoPageInterval, 5, 120, 30))
   }, [readerSettings])
 
   // 重新计算每页行数
   const recalculateLinesPerPage = useCallback(() => {
     if (contentRef.current) {
-      const contentHeight = contentRef.current.clientHeight
+      // clientHeight 含内边距；双页还包含页卡内边距，需要一并扣除
+      const extraVertical = pageMode === 'double' ? 60 : 0
+      const contentHeight = Math.max(80, contentRef.current.clientHeight - localPageMargin * 2 - extraVertical)
       const lh = readerSettings.lineHeight * readerSettings.fontSize
-      const newLp = Math.max(1, Math.floor(contentHeight / lh) - 2)
+      const newLp = Math.max(1, Math.floor(contentHeight / lh) - 1)
       linesPerPageRef.current = newLp
       setLinesPerPage(newLp)
     }
-  }, [readerSettings.lineHeight, readerSettings.fontSize])
+  }, [readerSettings.lineHeight, readerSettings.fontSize, localPageMargin, pageMode])
 
   useEffect(() => {
     recalculateLinesPerPage()
     window.addEventListener('resize', recalculateLinesPerPage)
     return () => window.removeEventListener('resize', recalculateLinesPerPage)
-  }, [recalculateLinesPerPage, pageMode])
+  }, [recalculateLinesPerPage, pageMode, localPageMargin])
 
   // 内容变化后重新计算每页行数（确保容器已渲染并有正确高度）
   useEffect(() => {
@@ -371,25 +530,35 @@ export default function NovelReader() {
     }
   }, [currentContent, pageMode, recalculateLinesPerPage])
 
-  // 章节切换时重置页码并滚动到顶部
+  // 章节切换时重置页码、滚动与动效快照
   useEffect(() => {
     setCurrentPage(0)
+    setScrollRatio(0)
+    setPageFx(null)
     if (scrollContentRef.current) {
       scrollContentRef.current.scrollTop = 0
     }
     if (contentRef.current) {
       contentRef.current.scrollTop = 0
     }
-    // TOC 高亮滚动
-    setTimeout(() => {
-      if (tocListRef.current) {
-        const activeEl = tocListRef.current.querySelector('[data-active="true"]')
-        if (activeEl) {
-          activeEl.scrollIntoView({ behavior: 'smooth', block: 'center' })
-        }
-      }
-    }, 100)
   }, [currentChapterIndex])
+
+  // 打开目录或切换章节时，直接定位到当前章节（滚动到可视区中间）
+  useEffect(() => {
+    if (!showToc) return
+    const timer = setTimeout(() => {
+      const list = tocListRef.current
+      if (!list) return
+      const activeEl = list.querySelector('[data-active="true"]')
+      if (!activeEl) return
+      const containerRect = list.getBoundingClientRect()
+      const activeRect = activeEl.getBoundingClientRect()
+      const offsetInList = activeRect.top - containerRect.top + list.scrollTop
+      const targetTop = offsetInList - list.clientHeight / 2 + activeEl.clientHeight / 2
+      list.scrollTo({ top: Math.max(0, targetTop), behavior: 'auto' })
+    }, 60)
+    return () => clearTimeout(timer)
+  }, [showToc, currentChapterIndex, tocSearchQuery])
 
   // 滚动进度保存
   useEffect(() => {
@@ -400,8 +569,10 @@ export default function NovelReader() {
     const handler = () => {
       if (!ticking) {
         requestAnimationFrame(() => {
-          const pct = el.scrollTop / (el.scrollHeight - el.clientHeight) * 100
-          if (!isNaN(pct) && isFinite(pct)) {
+          const raw = el.scrollTop / Math.max(1, el.scrollHeight - el.clientHeight)
+          if (!isNaN(raw) && isFinite(raw)) {
+            const pct = raw * 100
+            setScrollRatio(Math.min(1, Math.max(0, raw)))
             updateProgress(book?.id, Math.round(pct))
           }
           ticking = false
@@ -432,61 +603,147 @@ export default function NovelReader() {
   }, [])
 
   // ===== 操作函数 =====
-  const saveProgress = useCallback(() => {
+  const showAutoNotice = useCallback((message) => {
+    setAutoNotice(message)
+    if (autoNoticeTimerRef.current) clearTimeout(autoNoticeTimerRef.current)
+    autoNoticeTimerRef.current = setTimeout(() => setAutoNotice(''), 3000)
+  }, [])
+
+  const stopAutoPage = useCallback((message) => {
+    setLocalAutoPageEnabled(false)
+    updateReaderSettings({ autoPageEnabled: false })
+    setAutoCountdown(0)
+    if (message) showAutoNotice(message)
+  }, [updateReaderSettings, showAutoNotice])
+
+  // 用户手动翻页/跳章/滚动时终止自动翻页
+  const interruptAuto = useCallback(() => {
+    if (localAutoPageEnabled) stopAutoPage('已手动翻页，自动翻页已停止')
+  }, [localAutoPageEnabled, stopAutoPage])
+
+  // 保存进度时允许传入目标章节/页码，避免闭包里拿到上一页的旧值
+  const saveProgress = useCallback((override = {}) => {
     if (!book) return
-    store.setCurrentChapter(currentChapterIndex)
-    store.setCurrentPosition(currentPage)
+    const chapterIdx = override.chapterIndex ?? currentChapterIndex
+    const page = override.page ?? currentPage
+    const pages = override.pageCount ?? currentPageCount
+    store.setCurrentChapter(chapterIdx)
+    store.setCurrentPosition(page)
     saveReadingProgress(book.id)
-    updateProgress(book.id, Math.round(totalProgress))
-  }, [book, currentChapterIndex, currentPage, totalProgress, store, saveReadingProgress, updateProgress])
+    updateProgress(book.id, Math.round(computeTotalProgress(chapterIdx, page, pages, chapters.length)))
+  }, [book, currentChapterIndex, currentPage, currentPageCount, chapters.length, store, saveReadingProgress, updateProgress])
 
-  const prevPage = useCallback(() => {
-    if (currentPage > 0) {
-      setCurrentPage(p => p - 1)
-      saveProgress()
-    } else if (currentChapterIndex > 0) {
-      prevChapter()
-    }
-  }, [currentPage, currentChapterIndex])
+  const clearPageFx = useCallback(() => {
+    if (fxTimerRef.current) clearTimeout(fxTimerRef.current)
+    setPageFx(null)
+  }, [])
 
-  const nextPage = useCallback(() => {
-    if (currentPage < currentPageCount - 1) {
-      setCurrentPage(p => p + 1)
-      saveProgress()
-    } else if (currentChapterIndex < chapters.length - 1) {
-      nextChapter()
-    }
-  }, [currentPage, currentPageCount, currentChapterIndex, chapters.length])
+  // 记录旧页快照，让离场内容在动画期间继续可见
+  const startPageFx = useCallback((direction, pages, layer) => {
+    if (pageMode === 'scroll' || localPageEffect === 'none') return
+    setPageFx({ direction, pages, layer, key: Date.now() })
+    if (fxTimerRef.current) clearTimeout(fxTimerRef.current)
+    // 与 CSS 中 620ms 的翻书动画对齐，留 40ms 余量避免动画末尾被截断
+    fxTimerRef.current = setTimeout(() => setPageFx(null), 660)
+  }, [pageMode, localPageEffect])
 
-  const prevChapter = useCallback(() => {
+  const prevChapter = useCallback((opts = {}) => {
+    if (!opts.auto) interruptAuto()
     if (currentChapterIndex > 0) {
-      setCurrentChapterIndex(currentChapterIndex - 1)
+      const target = currentChapterIndex - 1
+      setCurrentChapterIndex(target)
       setCurrentPage(0)
-      saveProgress()
+      clearPageFx()
+      saveProgress({ chapterIndex: target, page: 0 })
+      return true
     }
-  }, [currentChapterIndex, saveProgress])
+    return false
+  }, [currentChapterIndex, interruptAuto, clearPageFx, saveProgress])
 
-  const nextChapter = useCallback(() => {
+  const nextChapter = useCallback((opts = {}) => {
+    if (!opts.auto) interruptAuto()
     if (currentChapterIndex < chapters.length - 1) {
-      setCurrentChapterIndex(currentChapterIndex + 1)
+      const target = currentChapterIndex + 1
+      setCurrentChapterIndex(target)
       setCurrentPage(0)
-      saveProgress()
+      clearPageFx()
+      saveProgress({ chapterIndex: target, page: 0 })
+      return true
     }
-  }, [currentChapterIndex, chapters.length, saveProgress])
+    return false
+  }, [currentChapterIndex, chapters.length, interruptAuto, clearPageFx, saveProgress])
+
+  const prevPage = useCallback((opts = {}) => {
+    if (!opts.auto) interruptAuto()
+    // 滚动模式：按一屏高度向上翻，到顶后进入上一章
+    if (pageMode === 'scroll') {
+      const el = scrollContentRef.current
+      if (!el) return false
+      if (el.scrollTop > 4) {
+        if (opts.auto) {
+          autoScrollingRef.current = true
+          setTimeout(() => { autoScrollingRef.current = false }, 900)
+        }
+        el.scrollBy({ top: -Math.max(200, el.clientHeight * 0.9), behavior: 'smooth' })
+        return true
+      }
+      return prevChapter({ auto: opts.auto })
+    }
+    if (currentPage > 0) {
+      const target = currentPage - 1
+      startPageFx('prev', [currentPageContentForDisplay, pageMode === 'double' ? nextPageContent : null], pageMode)
+      setCurrentPage(target)
+      saveProgress({ page: target })
+      return true
+    }
+    return prevChapter({ auto: opts.auto })
+  }, [pageMode, currentPage, interruptAuto, prevChapter, startPageFx, currentPageContentForDisplay, nextPageContent, saveProgress])
+
+  const nextPage = useCallback((opts = {}) => {
+    if (!opts.auto) interruptAuto()
+    // 滚动模式：按一屏高度向下翻，到底后进入下一章
+    if (pageMode === 'scroll') {
+      const el = scrollContentRef.current
+      if (!el) return false
+      const atBottom = el.scrollTop + el.clientHeight >= el.scrollHeight - 4
+      if (atBottom) {
+        return nextChapter({ auto: opts.auto })
+      }
+      if (opts.auto) {
+        autoScrollingRef.current = true
+        setTimeout(() => { autoScrollingRef.current = false }, 900)
+      }
+      el.scrollBy({ top: Math.max(200, el.clientHeight * 0.9), behavior: 'smooth' })
+      return true
+    }
+    if (currentPage < currentPageCount - 1) {
+      const target = currentPage + 1
+      startPageFx('next', [currentPageContentForDisplay, pageMode === 'double' ? nextPageContent : null], pageMode)
+      setCurrentPage(target)
+      saveProgress({ page: target })
+      return true
+    }
+    return nextChapter({ auto: opts.auto })
+  }, [pageMode, currentPage, currentPageCount, interruptAuto, nextChapter, startPageFx, currentPageContentForDisplay, nextPageContent, saveProgress])
 
   const jumpToChapter = useCallback((index) => {
+    interruptAuto()
     const clamped = Math.max(0, Math.min(chapters.length - 1, index))
     setCurrentChapterIndex(clamped)
     setCurrentPage(0)
+    clearPageFx()
     setShowToc(false)
-    saveProgress()
-  }, [chapters.length, saveProgress])
+    saveProgress({ chapterIndex: clamped, page: 0 })
+  }, [chapters.length, interruptAuto, clearPageFx, saveProgress])
 
   const jumpToBookmark = useCallback((bookmark) => {
+    interruptAuto()
     setCurrentChapterIndex(bookmark.chapterIndex)
     setCurrentPage(0)
+    clearPageFx()
     setShowBookmarks(false)
-  }, [])
+    saveProgress({ chapterIndex: bookmark.chapterIndex, page: 0 })
+  }, [interruptAuto, clearPageFx, saveProgress])
 
   const handleAddBookmark = useCallback(() => {
     if (!book || !currentChapter) return
@@ -511,6 +768,16 @@ export default function NovelReader() {
     setLocalCodeMode(newMode)
     updateReaderSettings({ codeMode: newMode })
   }, [localCodeMode, updateReaderSettings])
+
+  // 打开目录时清空搜索，确保当前章节一定在列表中并可定位
+  const toggleToc = useCallback(() => {
+    if (!showToc) {
+      setTocSearchQuery('')
+      setShowToc(true)
+    } else {
+      setShowToc(false)
+    }
+  }, [showToc])
 
   const toggleBossMode = useCallback(() => {
     setIsBossMode(m => !m)
@@ -538,29 +805,91 @@ export default function NovelReader() {
     updateReaderSettings({ textColor: color })
   }, [updateReaderSettings])
 
+  // 选自定义背景色即退出羊皮纸主题，避免纹理残留在自定义底色上
   const handleBgColorChange = useCallback((color) => {
-    updateReaderSettings({ backgroundColor: color })
+    setLocalThemeId('custom')
+    updateReaderSettings({ backgroundColor: color, themeId: 'custom' })
   }, [updateReaderSettings])
 
   const handlePageModeChange = useCallback((val) => {
-    setLocalPageMode(val)
-    updateReaderSettings({ pageMode: val })
+    const nextMode = normalizePageMode(val)
+    setLocalPageMode(nextMode)
+    updateReaderSettings({ pageMode: nextMode })
     setCurrentPage(0)
+    clearPageFx()
+  }, [updateReaderSettings, clearPageFx])
+
+  // 翻页动效独立于阅读模式保存；滚动模式下不播放
+  const handlePageEffectChange = useCallback((val) => {
+    const nextEffect = normalizePageEffect(val)
+    setLocalPageEffect(nextEffect)
+    updateReaderSettings({ pageEffect: nextEffect })
+    clearPageFx()
+  }, [updateReaderSettings, clearPageFx])
+
+  const handlePageMarginChange = useCallback((val) => {
+    const next = clampReaderNumber(val, 0, 80, 20)
+    setLocalPageMargin(next)
+    updateReaderSettings({ pageMargin: next })
   }, [updateReaderSettings])
 
+  const handleParagraphSpacingChange = useCallback((val) => {
+    const next = clampReaderNumber(val, 0, 40, 20)
+    setLocalParagraphSpacing(next)
+    updateReaderSettings({ paragraphSpacing: next })
+  }, [updateReaderSettings])
+
+  const handleBrightnessChange = useCallback((val) => {
+    const next = clampReaderNumber(val, 30, 100, 100)
+    setLocalBrightness(next)
+    updateReaderSettings({ brightness: next })
+  }, [updateReaderSettings])
+
+  const toggleAutoPage = useCallback(() => {
+    if (localAutoPageEnabled) {
+      setLocalAutoPageEnabled(false)
+      updateReaderSettings({ autoPageEnabled: false })
+      setAutoCountdown(0)
+    } else {
+      setLocalAutoPageEnabled(true)
+      updateReaderSettings({ autoPageEnabled: true })
+    }
+  }, [localAutoPageEnabled, updateReaderSettings])
+
+  const handleAutoPageIntervalChange = useCallback((val) => {
+    const next = clampReaderNumber(val, 5, 120, 30)
+    setLocalAutoPageInterval(next)
+    updateReaderSettings({ autoPageInterval: next })
+  }, [updateReaderSettings])
+
+  // 主题作为基础层配色预设，同步写入背景色与文字色
   const handleThemeChange = useCallback((val) => {
+    const theme = themes.find(t => t.id === val)
     setLocalThemeId(val)
-    updateReaderSettings({ themeId: val })
-  }, [updateReaderSettings])
+    updateReaderSettings(theme
+      ? { themeId: val, backgroundColor: theme.backgroundColor, textColor: theme.textColor }
+      : { themeId: val })
+  }, [themes, updateReaderSettings])
 
+  // 护眼与星空使用同一块阅读区背景，二者互斥，避免叠加覆盖
   const handleEyeCareToggle = useCallback((val) => {
     setLocalEyeCareMode(val)
-    updateReaderSettings({ eyeCareMode: val })
+    if (val) {
+      setLocalStarfieldMode(false)
+      updateReaderSettings({ eyeCareMode: true, starfieldMode: false })
+    } else {
+      updateReaderSettings({ eyeCareMode: false })
+    }
   }, [updateReaderSettings])
 
   const handleStarfieldToggle = useCallback((val) => {
     setLocalStarfieldMode(val)
-    updateReaderSettings({ starfieldMode: val })
+    if (val) {
+      setLocalEyeCareMode(false)
+      updateReaderSettings({ starfieldMode: true, eyeCareMode: false })
+    } else {
+      updateReaderSettings({ starfieldMode: false })
+    }
   }, [updateReaderSettings])
 
   const handleCodeModeToggle = useCallback((val) => {
@@ -568,9 +897,129 @@ export default function NovelReader() {
     updateReaderSettings({ codeMode: val })
   }, [updateReaderSettings])
 
+  // ===== 自动翻页 =====
+  // 失焦/切后台时暂停，回到前台继续
+  useEffect(() => {
+    const syncActive = () => setIsWindowActive(!document.hidden && document.hasFocus())
+    syncActive()
+    window.addEventListener('focus', syncActive)
+    window.addEventListener('blur', syncActive)
+    document.addEventListener('visibilitychange', syncActive)
+    return () => {
+      window.removeEventListener('focus', syncActive)
+      window.removeEventListener('blur', syncActive)
+      document.removeEventListener('visibilitychange', syncActive)
+    }
+  }, [])
+
+  // 自动滚动期间用户主动滚动，视为手动干预并停止自动翻页
+  useEffect(() => {
+    if (!localAutoPageEnabled || pageMode !== 'scroll') return
+    const el = scrollContentRef.current
+    if (!el) return
+    const handler = () => {
+      if (!autoScrollingRef.current) interruptAuto()
+    }
+    el.addEventListener('scroll', handler, { passive: true })
+    return () => el.removeEventListener('scroll', handler)
+  }, [localAutoPageEnabled, pageMode, interruptAuto])
+
+  const autoPaused =
+    !isWindowActive || showSettings || showToc || showBookmarks || isBossMode || isLoading || isLoadingChapter
+  const autoAtBookEnd =
+    chapters.length > 0 &&
+    currentChapterIndex >= chapters.length - 1 &&
+    pageMode !== 'scroll' &&
+    currentPage >= currentPageCount - 1
+
+  useEffect(() => {
+    if (!localAutoPageEnabled) {
+      setAutoCountdown(0)
+      return
+    }
+    if (autoPaused) {
+      setAutoCountdown(0)
+      return
+    }
+    if (autoAtBookEnd) {
+      stopAutoPage('已到全书末尾，自动翻页已停止')
+      return
+    }
+
+    setAutoCountdown(localAutoPageInterval)
+    const tick = setInterval(() => {
+      setAutoCountdown(prev => (prev > 0 ? prev - 1 : 0))
+    }, 1000)
+    // 每次成功翻页后 autoPulse 变化，effect 重新计时
+    const advance = setTimeout(() => {
+      const advanced = nextPage({ auto: true })
+      if (advanced) {
+        setAutoPulse(p => p + 1)
+      } else {
+        stopAutoPage('已到全书末尾，自动翻页已停止')
+      }
+    }, localAutoPageInterval * 1000)
+
+    return () => {
+      clearInterval(tick)
+      clearTimeout(advance)
+    }
+  }, [localAutoPageEnabled, localAutoPageInterval, autoPaused, autoAtBookEnd, autoPulse, pageMode, currentChapterIndex, currentPage, nextPage, stopAutoPage])
+
+  // 切回滚动模式或选择无动效时，立即清掉可能残留的翻页快照
+  useEffect(() => {
+    if (pageMode === 'scroll' || localPageEffect === 'none') clearPageFx()
+  }, [pageMode, localPageEffect, clearPageFx])
+
+  // 一键复制当前整章（纯文本 + HTML，粘贴后保留段落、缩进与行距）
+  const copyCurrentChapter = useCallback(async () => {
+    if (!currentChapter || currentContent.length === 0) return
+
+    const title = currentChapter.title || book?.title || ''
+    const fontFamily = (localFontFamily === 'default' ? 'SimSun' : localFontFamily)
+      .replace(/["'<>]/g, '')
+    const bodyHtml = [
+      `<h2 style="margin:0 0 1em 0;text-align:center;font-family:'${fontFamily}';font-size:${localFontSize + 4}px;font-weight:700;color:#111111;">${escapeHtml(title)}</h2>`,
+      ...currentContent.map(para =>
+        `<p style="margin:0 0 0.8em 0;text-indent:2em;text-align:justify;line-height:${localLineHeight};font-size:${localFontSize}px;font-family:'${fontFamily}';color:#1f1f1f;">${escapeHtml(para)}</p>`
+      ),
+    ].join('')
+    const html = `<!DOCTYPE html><html><head><meta charset="utf-8"></head><body style="margin:0;">${bodyHtml}</body></html>`
+    const text = `${title}\n\n${currentContent.map(para => `　　${para}`).join('\n\n')}`
+
+    try {
+      let copied = false
+      if (window.electronAPI?.novel?.copyChapter) {
+        const result = await window.electronAPI.novel.copyChapter({ text, html })
+        copied = !!result?.success
+        if (!copied) throw new Error(result?.error || '复制失败')
+      } else if (navigator.clipboard?.write && window.ClipboardItem) {
+        await navigator.clipboard.write([
+          new ClipboardItem({
+            'text/plain': new Blob([text], { type: 'text/plain' }),
+            'text/html': new Blob([html], { type: 'text/html' }),
+          }),
+        ])
+        copied = true
+      } else {
+        copied = copyRichTextFallback(bodyHtml)
+      }
+      if (!copied) throw new Error('复制失败')
+      setCopyStatus('success')
+    } catch (error) {
+      console.error('复制章节失败:', error)
+      setCopyStatus('error')
+    } finally {
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current)
+      copyTimerRef.current = setTimeout(() => setCopyStatus('idle'), 2000)
+    }
+  }, [currentChapter, currentContent, book?.title, localFontSize, localLineHeight, localFontFamily])
+
   // ===== 阅读区点击翻页 =====
   const handleReadingClick = useCallback((e) => {
     if (pageMode === 'scroll') return
+    // 触摸滑动手势结束后会补发 click，避免连续翻两页
+    if (suppressClickRef.current) return
     const target = e.target
     if (target.closest('[data-panel]') || target.closest('button') || target.closest('input') || target.closest('select')) return
 
@@ -602,14 +1051,43 @@ export default function NovelReader() {
     return () => readingArea.removeEventListener('wheel', wheelHandler)
   }, [handleReadingWheel])
 
+  // 单页/双页模式下的左右滑动触摸手势
+  const handleReadingTouchStart = useCallback((e) => {
+    if (pageMode === 'scroll') return
+    const touch = e.touches[0]
+    if (!touch) return
+    touchStartRef.current = { x: touch.clientX, y: touch.clientY }
+  }, [pageMode])
+
+  const handleReadingTouchEnd = useCallback((e) => {
+    if (pageMode === 'scroll') return
+    const start = touchStartRef.current
+    touchStartRef.current = null
+    if (!start) return
+    const touch = e.changedTouches[0]
+    if (!touch) return
+    const dx = touch.clientX - start.x
+    const dy = touch.clientY - start.y
+    if (Math.abs(dx) < 50 || Math.abs(dx) < Math.abs(dy) * 1.5) return
+
+    suppressClickRef.current = true
+    if (suppressClickTimerRef.current) clearTimeout(suppressClickTimerRef.current)
+    suppressClickTimerRef.current = setTimeout(() => { suppressClickRef.current = false }, 400)
+    if (dx < 0) nextPage()
+    else prevPage()
+  }, [pageMode, nextPage, prevPage])
+
   // 双击切换代码模式
   const handleDoubleClick = useCallback(() => {
     toggleCodeMode()
   }, [toggleCodeMode])
 
   // ===== 星空背景动画 =====
+  // 依赖 localStarfieldMode 和 isLoading：
+  // 加载界面期间 canvas 未渲染，需在 isLoading 变为 false 后重新启动动画
   useEffect(() => {
     if (!localStarfieldMode) return
+    if (isLoading) return
     const canvas = starfieldCanvasRef.current
     if (!canvas) return
     const ctx = canvas.getContext('2d')
@@ -711,13 +1189,13 @@ export default function NovelReader() {
       window.removeEventListener('resize', resize)
       cancelAnimationFrame(animId)
     }
-  }, [localStarfieldMode])
+  }, [localStarfieldMode, isLoading])
 
   // ===== 键盘快捷键 =====
   useEffect(() => {
     const handler = (e) => {
-      // 如果有面板打开或焦点在输入框，不处理
-      if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT' || e.target.tagName === 'TEXTAREA') return
+      // 如果有面板打开或焦点在输入框/按钮，不处理
+      if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT' || e.target.tagName === 'TEXTAREA' || e.target.tagName === 'BUTTON') return
 
       // Boss 模式下的特殊快捷键
       if (isBossMode) {
@@ -739,6 +1217,18 @@ export default function NovelReader() {
         return
       }
 
+      // 通用翻页快捷键：空格/PageDown 下一页，PageUp 上一页
+      if (e.key === ' ' || e.key === 'PageDown') {
+        e.preventDefault()
+        nextPage()
+        return
+      }
+      if (e.key === 'PageUp') {
+        e.preventDefault()
+        prevPage()
+        return
+      }
+
       // 翻页快捷键
       if (pageMode === 'scroll') {
         if (e.key === 'ArrowUp') {
@@ -751,6 +1241,12 @@ export default function NovelReader() {
           if (scrollContentRef.current) {
             scrollContentRef.current.scrollBy({ top: 200, behavior: 'smooth' })
           }
+        } else if (e.key === 'ArrowLeft') {
+          e.preventDefault()
+          prevPage()
+        } else if (e.key === 'ArrowRight') {
+          e.preventDefault()
+          nextPage()
         }
       } else {
         if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') {
@@ -858,17 +1354,25 @@ export default function NovelReader() {
   const renderNormalContent = (paragraphs) => {
     return paragraphs.map((para, idx) => (
       <p key={idx} style={{
-        margin: pageMode === 'scroll' ? '0 0 20px 0' : 0,
+        margin: `0 0 ${localParagraphSpacing}px 0`,
         textIndent: '2em',
         textAlign: 'justify',
         lineHeight: localLineHeight,
         fontSize: localFontSize,
-        fontFamily: localFontFamily,
-        color: localStarfieldMode ? '#c8d6e5' : localEyeCareMode ? '#3a3a2a' : readerSettings.textColor,
+        fontFamily: localFontFamily === 'default' ? 'inherit' : localFontFamily,
+        color: appearance.textColor,
       }}>
         {para}
       </p>
     ))
+  }
+
+  // 翻页动效 class：book 按单页/双页方向区分，滑动类按方向位移
+  const getPageFxClass = (direction, layer) => {
+    if (localPageEffect === 'book') return `reader-fx-book-${layer}-${direction}`
+    if (localPageEffect === 'slide') return `reader-fx-slide-${direction}`
+    if (localPageEffect === 'vertical') return `reader-fx-vertical-${direction}`
+    return ''
   }
 
   // ===== Boss Mode 渲染 =====
@@ -998,11 +1502,6 @@ export default function NovelReader() {
   }
 
   // ===== 主渲染 =====
-  const contentFontSize = localFontSize
-  const contentLineHeight = localLineHeight
-  const contentFontFamily = localFontFamily
-  const contentColor = codeMode ? '#a9b7c6' : readerSettings.textColor
-
   return (
     <div
       style={{
@@ -1033,12 +1532,28 @@ export default function NovelReader() {
             返回书架
           </button>
           <button
-            onClick={() => setShowToc(s => !s)}
+            onClick={toggleToc}
             style={{ background: uiVars.btnBg, border: 'none', color: uiVars.btnText, borderRadius: 0, padding: '4px 12px', fontSize: 12, cursor: 'pointer' }}
             onMouseEnter={e => e.target.style.background = '#5a5d61'}
             onMouseLeave={e => e.target.style.background = uiVars.btnBg}
           >
             目录
+          </button>
+          <button
+            onClick={copyCurrentChapter}
+            disabled={currentContent.length === 0 || isLoadingChapter}
+            title="复制当前整章，粘贴后保留段落、缩进和行距"
+            style={{
+              background: copyStatus === 'success' ? '#4CAF50' : uiVars.btnBg,
+              border: 'none', color: copyStatus === 'success' ? '#ffffff' : uiVars.btnText,
+              borderRadius: 0, padding: '4px 12px', fontSize: 12,
+              cursor: (currentContent.length === 0 || isLoadingChapter) ? 'not-allowed' : 'pointer',
+              opacity: (currentContent.length === 0 || isLoadingChapter) ? 0.5 : 1,
+            }}
+            onMouseEnter={e => { if (copyStatus !== 'success') e.target.style.background = '#5a5d61' }}
+            onMouseLeave={e => { if (copyStatus !== 'success') e.target.style.background = uiVars.btnBg }}
+          >
+            {copyStatus === 'success' ? '已复制' : copyStatus === 'error' ? '复制失败' : '一键复制'}
           </button>
         </div>
 
@@ -1091,6 +1606,21 @@ export default function NovelReader() {
             onMouseLeave={e => { if (!isBossMode) e.target.style.background = uiVars.btnBg }}
           >
             {isBossMode ? '退出领导模式' : '领导模式'}
+          </button>
+          <button
+            onClick={toggleAutoPage}
+            title="自动翻页：手动翻页、切后台或到达全书末尾时自动停止"
+            style={{
+              background: localAutoPageEnabled ? '#4CAF50' : uiVars.btnBg,
+              border: 'none', color: localAutoPageEnabled ? '#ffffff' : uiVars.btnText,
+              borderRadius: 0, padding: '4px 12px', fontSize: 12, cursor: 'pointer',
+            }}
+            onMouseEnter={e => { if (!localAutoPageEnabled) e.target.style.background = '#5a5d61' }}
+            onMouseLeave={e => { if (!localAutoPageEnabled) e.target.style.background = uiVars.btnBg }}
+          >
+            {localAutoPageEnabled
+              ? (autoPaused ? '自动暂停' : `自动 ${autoCountdown}s`)
+              : '自动翻页'}
           </button>
           <button
             onClick={() => setShowSettings(s => !s)}
@@ -1184,24 +1714,20 @@ export default function NovelReader() {
           style={{
             flex: 1, position: 'relative', minHeight: 0,
             display: 'flex', flexDirection: 'column',
-            overflow: pageMode === 'scroll' ? 'hidden' : 'hidden',
-            // 星空模式用深空背景，护眼模式用暖色，其他透明
-            background: localStarfieldMode
-              ? '#0a0f14'
-              : localEyeCareMode
-                ? 'linear-gradient(to bottom, #f0f4e8 0%, #e8edd8 50%, #f2f6ea 100%)'
-                : 'transparent',
-            color: localStarfieldMode
-              ? '#c8d6e5'
-              : localEyeCareMode
-                ? '#3a3a2a'
-                : 'inherit',
+            overflow: 'hidden',
+            // 统一外观：背景色与文字色由 resolveReaderAppearance 按优先级解析
+            background: appearance.backgroundColor,
+            color: appearance.textColor,
           }}
           onClick={handleReadingClick}
           onDoubleClick={handleDoubleClick}
+          onTouchStart={handleReadingTouchStart}
+          onTouchEnd={handleReadingTouchEnd}
         >
-          {/* 星空背景 canvas */}
-          {localStarfieldMode && (
+          {/* 羊皮纸纹理：仅基础层主题生效，高优先级模式自动隐藏 */}
+          {isParchment && <ParchmentTexture />}
+          {/* 星空背景 canvas（代码伪装优先级最高，开启时不显示星空） */}
+          {localStarfieldMode && !localCodeMode && (
             <canvas
               ref={starfieldCanvasRef}
               style={{
@@ -1246,7 +1772,7 @@ export default function NovelReader() {
             marginBottom: codeMode ? 0 : 24, padding: codeMode ? '12px 16px' : 16,
             borderBottom: `1px solid ${uiVars.sidebarBorder}`,
             background: codeMode ? '#2d2d30' : 'transparent',
-            color: codeMode ? '#cc7832' : (localStarfieldMode ? '#c8d6e5' : localEyeCareMode ? '#3a3a2a' : uiVars.textColor),
+            color: codeMode ? '#cc7832' : uiVars.textColor,
             fontStyle: codeMode ? 'italic' : 'normal',
             flexShrink: 0,
             position: 'relative', zIndex: 1,
@@ -1259,7 +1785,7 @@ export default function NovelReader() {
             <div
               ref={scrollContentRef}
               style={{
-                flex: 1, overflowY: 'auto', padding: 16,
+                flex: 1, overflowY: 'auto', padding: localPageMargin,
                 position: 'relative', zIndex: 1,
               }}
             >
@@ -1274,14 +1800,14 @@ export default function NovelReader() {
 
           {/* 单页模式 */}
           {pageMode === 'single' && (
-            <div ref={contentRef} style={{ flex: 1, position: 'relative', overflow: 'hidden', padding: 16, zIndex: 1 }}>
+            <div ref={contentRef} style={{ flex: 1, position: 'relative', overflow: 'hidden', padding: localPageMargin, zIndex: 1, perspective: 1600 }}>
               <div style={{
                 maxWidth: 800, margin: '0 auto',
                 display: 'flex',
                 height: '100%',
               }}>
                 <div style={{
-                  flexShrink: 0, width: '100%', transition: 'transform 0.3s ease',
+                  flexShrink: 0, width: '100%',
                 }}>
                   {codeMode
                     ? renderCodeContent(currentPageContentForDisplay)
@@ -1289,6 +1815,25 @@ export default function NovelReader() {
                   }
                 </div>
               </div>
+              {/* 单页翻页动效：旧页快照在动画结束后移除 */}
+              {pageFx && pageFx.layer === 'single' && localPageEffect !== 'none' && (
+                <div
+                  key={pageFx.key}
+                  className={getPageFxClass(pageFx.direction, 'single')}
+                  style={{
+                    position: 'absolute', inset: 0, padding: localPageMargin, zIndex: 2,
+                    pointerEvents: 'none', overflow: 'hidden',
+                    background: appearance.backgroundColor, color: appearance.textColor,
+                  }}
+                >
+                  <div style={{ maxWidth: 800, margin: '0 auto', width: '100%', height: '100%' }}>
+                    {codeMode
+                      ? renderCodeContent(pageFx.pages[0] || [])
+                      : renderNormalContent(pageFx.pages[0] || [])
+                    }
+                  </div>
+                </div>
+              )}
             </div>
           )}
 
@@ -1296,21 +1841,18 @@ export default function NovelReader() {
           {pageMode === 'double' && (
             <div ref={contentRef} style={{
               flex: 1, position: 'relative', overflow: 'hidden',
-              padding: 20, display: 'flex', justifyContent: 'center',
+              padding: localPageMargin, display: 'flex', justifyContent: 'center',
             }}>
               <div style={{ display: 'flex', gap: 20, width: '100%', maxWidth: 1200, perspective: 2000 }}>
                 {/* 左页 */}
                 <div style={{
                   flex: 1, minWidth: 0, padding: '30px 40px', position: 'relative', overflow: 'hidden',
-                  background: 'linear-gradient(to bottom, #f5f0e6 0%, #e8e0d0 50%, #f0e8d8 100%)',
-                  boxShadow: '0 1px 3px rgba(0,0,0,0.1), 0 4px 6px rgba(0,0,0,0.05), inset 0 0 60px rgba(139,119,101,0.05)',
-                  borderRadius: 2, borderRight: '1px solid #d4c8b8', transformOrigin: 'right center',
+                  background: appearance.backgroundColor,
+                  boxShadow: isBgDark
+                    ? '0 1px 3px rgba(0,0,0,0.35), 0 4px 6px rgba(0,0,0,0.25)'
+                    : '0 1px 3px rgba(0,0,0,0.1), 0 4px 6px rgba(0,0,0,0.05)',
+                  borderRadius: 2, borderRight: `1px solid ${uiVars.sidebarBorder}`, transformOrigin: 'right center',
                 }}>
-                  {/* 纸张纹理 */}
-                  <div style={{
-                    position: 'absolute', top: 0, left: 0, right: 0, bottom: 0, pointerEvents: 'none',
-                    backgroundImage: 'radial-gradient(ellipse at 20% 30%, rgba(139,119,101,0.03) 0%, transparent 50%), radial-gradient(ellipse at 80% 70%, rgba(139,119,101,0.02) 0%, transparent 50%)',
-                  }} />
                   <div style={{ position: 'relative', zIndex: 1 }}>
                     {codeMode
                       ? renderCodeContent(currentPageContentForDisplay)
@@ -1321,14 +1863,12 @@ export default function NovelReader() {
                 {/* 右页 */}
                 <div style={{
                   flex: 1, minWidth: 0, padding: '30px 40px', position: 'relative', overflow: 'hidden',
-                  background: 'linear-gradient(to bottom, #f5f0e6 0%, #e8e0d0 50%, #f0e8d8 100%)',
-                  boxShadow: '0 1px 3px rgba(0,0,0,0.1), 0 4px 6px rgba(0,0,0,0.05), inset 0 0 60px rgba(139,119,101,0.05)',
+                  background: appearance.backgroundColor,
+                  boxShadow: isBgDark
+                    ? '0 1px 3px rgba(0,0,0,0.35), 0 4px 6px rgba(0,0,0,0.25)'
+                    : '0 1px 3px rgba(0,0,0,0.1), 0 4px 6px rgba(0,0,0,0.05)',
                   borderRadius: 2, transformOrigin: 'left center',
                 }}>
-                  <div style={{
-                    position: 'absolute', top: 0, left: 0, right: 0, bottom: 0, pointerEvents: 'none',
-                    backgroundImage: 'radial-gradient(ellipse at 20% 30%, rgba(139,119,101,0.03) 0%, transparent 50%), radial-gradient(ellipse at 80% 70%, rgba(139,119,101,0.02) 0%, transparent 50%)',
-                  }} />
                   <div style={{ position: 'relative', zIndex: 1 }}>
                     {codeMode
                       ? renderCodeContent(nextPageContent, currentPageContentForDisplay.length)
@@ -1337,18 +1877,108 @@ export default function NovelReader() {
                   </div>
                 </div>
               </div>
+
+              {/* 双页翻页动效：仿真翻书只动单侧页，滑动类动效整屏位移 */}
+              {pageFx && pageFx.layer === 'double' && localPageEffect !== 'none' && (
+                <div
+                  key={pageFx.key}
+                  style={{
+                    position: 'absolute', inset: 0, padding: localPageMargin, zIndex: 2,
+                    pointerEvents: 'none', overflow: 'hidden',
+                    display: 'flex', justifyContent: 'center',
+                  }}
+                >
+                  {localPageEffect === 'book' ? (
+                    <div style={{ display: 'flex', gap: 20, width: '100%', maxWidth: 1200, perspective: 2000 }}>
+                      <div style={{ flex: 1, minWidth: 0, position: 'relative' }}>
+                        {pageFx.direction === 'prev' && (
+                          <div
+                            className={getPageFxClass('prev', 'double')}
+                            style={{
+                              position: 'absolute', inset: 0, padding: '30px 40px', overflow: 'hidden',
+                              background: appearance.backgroundColor, color: appearance.textColor,
+                              borderRadius: 2,
+                            }}
+                          >
+                            {codeMode
+                              ? renderCodeContent(pageFx.pages[0] || [])
+                              : renderNormalContent(pageFx.pages[0] || [])}
+                          </div>
+                        )}
+                      </div>
+                      <div style={{ flex: 1, minWidth: 0, position: 'relative' }}>
+                        {pageFx.direction === 'next' && (
+                          <div
+                            className={getPageFxClass('next', 'double')}
+                            style={{
+                              position: 'absolute', inset: 0, padding: '30px 40px', overflow: 'hidden',
+                              background: appearance.backgroundColor, color: appearance.textColor,
+                              borderRadius: 2,
+                            }}
+                          >
+                            {codeMode
+                              ? renderCodeContent(pageFx.pages[1] || [])
+                              : renderNormalContent(pageFx.pages[1] || [])}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  ) : (
+                    <div
+                      className={getPageFxClass(pageFx.direction, 'spread')}
+                      style={{ display: 'flex', gap: 20, width: '100%', maxWidth: 1200 }}
+                    >
+                      {[0, 1].map(idx => (
+                        <div key={idx} style={{
+                          flex: 1, minWidth: 0, padding: '30px 40px', overflow: 'hidden',
+                          background: appearance.backgroundColor, color: appearance.textColor,
+                          boxShadow: isBgDark
+                            ? '0 1px 3px rgba(0,0,0,0.35), 0 4px 6px rgba(0,0,0,0.25)'
+                            : '0 1px 3px rgba(0,0,0,0.1), 0 4px 6px rgba(0,0,0,0.05)',
+                          borderRadius: 2,
+                        }}>
+                          {codeMode
+                            ? renderCodeContent(pageFx.pages[idx] || [])
+                            : renderNormalContent(pageFx.pages[idx] || [])}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
           )}
 
-          {/* 百分比指示器 */}
+          {/* 亮度遮罩：100 为原始亮度，向下只做变暗，避免影响面板与文字对比 */}
+          {localBrightness < 100 && (
+            <div style={{
+              position: 'absolute', inset: 0, background: '#000000',
+              opacity: (100 - localBrightness) / 100,
+              pointerEvents: 'none', zIndex: 4,
+            }} />
+          )}
+
+          {/* 进度与剩余时间指示器 */}
           <div style={{
             position: 'fixed', bottom: 20, right: 20,
             padding: '6px 12px', background: 'rgba(0,0,0,0.7)',
             color: '#a9b7c6', borderRadius: 4, fontSize: 12, fontFamily: 'monospace',
-            zIndex: 5,
+            zIndex: 5, display: 'flex', gap: 8,
           }}>
-            {Math.round(totalProgress)}%
+            <span>{Math.round(totalProgress)}%</span>
+            {remainingText && <span style={{ color: '#8f9aa5' }}>· {remainingText}</span>}
           </div>
+
+          {/* 自动翻页状态提示 */}
+          {autoNotice && (
+            <div style={{
+              position: 'fixed', bottom: 92, left: '50%', transform: 'translateX(-50%)',
+              padding: '6px 14px', borderRadius: 4, background: 'rgba(0,0,0,0.78)',
+              color: '#ffffff', fontSize: 12, zIndex: 11, pointerEvents: 'none',
+            }}>
+              {autoNotice}
+            </div>
+          )}
 
           {/* 翻页提示（非代码模式） */}
           {!codeMode && pageMode !== 'scroll' && (
@@ -1384,34 +2014,32 @@ export default function NovelReader() {
         >
           上一章
         </button>
-        {pageMode !== 'scroll' && (
-          <>
-            <button
-              onClick={prevPage}
-              style={{
-                padding: '6px 16px', borderRadius: 4,
-                background: uiVars.navBtnBg, border: `1px solid ${uiVars.navBtnBorder}`,
-                color: uiVars.navBtnText, fontSize: 12, cursor: 'pointer',
-              }}
-              onMouseEnter={e => e.target.style.background = uiVars.navBtnHover}
-              onMouseLeave={e => e.target.style.background = uiVars.navBtnBg}
-            >
-              上一页
-            </button>
-            <button
-              onClick={nextPage}
-              style={{
-                padding: '6px 16px', borderRadius: 4,
-                background: uiVars.navBtnBg, border: `1px solid ${uiVars.navBtnBorder}`,
-                color: uiVars.navBtnText, fontSize: 12, cursor: 'pointer',
-              }}
-              onMouseEnter={e => e.target.style.background = uiVars.navBtnHover}
-              onMouseLeave={e => e.target.style.background = uiVars.navBtnBg}
-            >
-              下一页
-            </button>
-          </>
-        )}
+        <button
+          onClick={prevPage}
+          title={pageMode === 'scroll' ? '向上滚动一屏，到顶后进入上一章' : '上一页'}
+          style={{
+            padding: '6px 16px', borderRadius: 4,
+            background: uiVars.navBtnBg, border: `1px solid ${uiVars.navBtnBorder}`,
+            color: uiVars.navBtnText, fontSize: 12, cursor: 'pointer',
+          }}
+          onMouseEnter={e => e.target.style.background = uiVars.navBtnHover}
+          onMouseLeave={e => e.target.style.background = uiVars.navBtnBg}
+        >
+          上一页
+        </button>
+        <button
+          onClick={nextPage}
+          title={pageMode === 'scroll' ? '向下滚动一屏，到底后进入下一章' : '下一页'}
+          style={{
+            padding: '6px 16px', borderRadius: 4,
+            background: uiVars.navBtnBg, border: `1px solid ${uiVars.navBtnBorder}`,
+            color: uiVars.navBtnText, fontSize: 12, cursor: 'pointer',
+          }}
+          onMouseEnter={e => e.target.style.background = uiVars.navBtnHover}
+          onMouseLeave={e => e.target.style.background = uiVars.navBtnBg}
+        >
+          下一页
+        </button>
         <button
           onClick={nextChapter}
           disabled={currentChapterIndex >= chapters.length - 1}
@@ -1442,169 +2070,279 @@ export default function NovelReader() {
             <button onClick={() => setShowSettings(false)} style={{ background: 'transparent', border: 'none', color: '#808080', cursor: 'pointer', padding: '2px 6px' }}>关闭</button>
           </div>
 
-          {/* 字体大小 */}
-          <div style={{ padding: '12px 16px', borderBottom: '1px solid #3c3c3c' }}>
-            <label style={{ display: 'block', marginBottom: 8, fontWeight: 500, fontSize: 13, color: '#a9b7c6' }}>字体大小</label>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-              <input type="range" min="12" max="32" value={localFontSize}
-                onChange={e => handleFontSizeChange(Number(e.target.value))}
-                style={{ flex: 1, accentColor: '#007acc' }}
-              />
-              <span style={{ fontSize: 12, color: '#007acc', fontFamily: 'monospace', minWidth: 36, textAlign: 'right' }}>{localFontSize}px</span>
+          {/* 背景效果优先级说明 */}
+          <div style={{ padding: '8px 16px', borderBottom: '1px solid #3c3c3c', fontSize: 11, lineHeight: 1.7, color: '#808080' }}>
+            生效优先级：代码伪装 &gt; 星空背景 &gt; 护眼模式 &gt; 主题/背景颜色
+            <br />
+            羊皮纸属于「主题」基础层；当前生效：<span style={{ color: '#007acc' }}>{appearanceLabel}</span>
+          </div>
+
+          {/* 1. 阅读模式与翻页动效（放在面板最上方） */}
+          <details open style={{ borderBottom: '1px solid #3c3c3c' }}>
+            <summary style={{ padding: '10px 16px', cursor: 'pointer', fontSize: 13, color: '#a9b7c6' }}>阅读模式与翻页动效</summary>
+            <div style={{ padding: '0 16px 12px' }}>
+              <label style={{ display: 'block', marginBottom: 8, fontWeight: 500, fontSize: 12, color: '#a9b7c6' }}>阅读模式（内容如何组织）</label>
+              <div style={{ display: 'flex', gap: 12, flexWrap: 'wrap' }}>
+                {[
+                  { value: 'scroll', label: '滚动模式' },
+                  { value: 'single', label: '单页翻页' },
+                  { value: 'double', label: '双页翻页' },
+                ].map(mode => (
+                  <label key={mode.value} style={{ display: 'flex', alignItems: 'center', gap: 4, cursor: 'pointer', fontSize: 12, color: '#a9b7c6' }}>
+                    <input
+                      type="radio" name="pageMode" value={mode.value} checked={localPageMode === mode.value}
+                      onChange={() => handlePageModeChange(mode.value)}
+                      style={{ accentColor: '#007acc' }}
+                    />
+                    {mode.label}
+                  </label>
+                ))}
+              </div>
+
+              <label style={{ display: 'block', margin: '12px 0 6px', fontWeight: 500, fontSize: 12, color: '#a9b7c6' }}>翻页动效（仅单页/双页播放）</label>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, 1fr)', gap: 6 }}>
+                {PAGE_EFFECT_OPTIONS.map(effect => (
+                  <button
+                    key={effect.value}
+                    onClick={() => handlePageEffectChange(effect.value)}
+                    style={{
+                      padding: '6px 8px', fontSize: 12, borderRadius: 4, cursor: 'pointer',
+                      background: localPageEffect === effect.value ? '#007acc' : '#1e1e1e',
+                      color: localPageEffect === effect.value ? '#ffffff' : '#a9b7c6',
+                      border: localPageEffect === effect.value ? '1px solid #007acc' : '1px solid #3c3c3c',
+                    }}
+                  >
+                    {effect.label}
+                  </button>
+                ))}
+              </div>
+              <div style={{ marginTop: 8, fontSize: 11, lineHeight: 1.6, color: '#808080' }}>
+                两个维度独立保存：滚动模式自动停用动效，切回单页/双页会恢复所选动效；低性能设备可选「无动效」。
+                {localPageMode === 'scroll' && <span style={{ color: '#d7ba7d' }}> 当前滚动模式，动效未参与。</span>}
+              </div>
             </div>
-          </div>
+          </details>
 
-          {/* 行高 */}
-          <div style={{ padding: '12px 16px', borderBottom: '1px solid #3c3c3c' }}>
-            <label style={{ display: 'block', marginBottom: 8, fontWeight: 500, fontSize: 13, color: '#a9b7c6' }}>行高</label>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-              <input type="range" min="1.2" max="3" step="0.1" value={localLineHeight}
-                onChange={e => handleLineHeightChange(Number(e.target.value))}
-                style={{ flex: 1, accentColor: '#007acc' }}
-              />
-              <span style={{ fontSize: 12, color: '#007acc', fontFamily: 'monospace', minWidth: 36, textAlign: 'right' }}>{localLineHeight.toFixed(1)}</span>
-            </div>
-          </div>
-
-          {/* 字体选择 */}
-          <div style={{ padding: '12px 16px', borderBottom: '1px solid #3c3c3c' }}>
-            <label style={{ display: 'block', marginBottom: 8, fontWeight: 500, fontSize: 13, color: '#a9b7c6' }}>字体</label>
-            <select
-              value={localFontFamily}
-              onChange={e => handleFontFamilyChange(e.target.value)}
-              style={{
-                width: '100%', height: 32, padding: '0 8px',
-                background: '#1e1e1e', border: '1px solid #3c3c3c', borderRadius: 4,
-                color: '#a9b7c6', fontSize: 12, outline: 'none', cursor: 'pointer',
-              }}
-            >
-              {fonts.map(f => (
-                <option key={f.id} value={f.id} style={{ background: '#1e1e1e', color: '#a9b7c6' }}>{f.name}</option>
-              ))}
-            </select>
-          </div>
-
-          {/* 文字颜色 */}
-          <div style={{ padding: '12px 16px', borderBottom: '1px solid #3c3c3c' }}>
-            <label style={{ display: 'block', marginBottom: 8, fontWeight: 500, fontSize: 13, color: '#a9b7c6' }}>文字颜色</label>
-            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-              {textColors.map(c => (
-                <button
-                  key={c.value}
-                  title={c.name}
-                  onClick={() => handleTextColorChange(c.value)}
-                  style={{
-                    width: 32, height: 32, borderRadius: 4, border: readerSettings.textColor === c.value ? '2px solid #007acc' : '2px solid transparent',
-                    background: c.value, cursor: 'pointer', transition: 'all 0.2s',
-                  }}
+          {/* 2. 自动翻页 */}
+          <details open style={{ borderBottom: '1px solid #3c3c3c' }}>
+            <summary style={{ padding: '10px 16px', cursor: 'pointer', fontSize: 13, color: '#a9b7c6' }}>自动翻页</summary>
+            <div style={{ padding: '0 16px 12px' }}>
+              <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13, color: '#a9b7c6' }}>
+                <input
+                  type="checkbox" checked={localAutoPageEnabled}
+                  onChange={() => toggleAutoPage()}
+                  style={{ accentColor: '#007acc' }}
                 />
-              ))}
-            </div>
-          </div>
-
-          {/* 背景颜色 */}
-          <div style={{ padding: '12px 16px', borderBottom: '1px solid #3c3c3c' }}>
-            <label style={{ display: 'block', marginBottom: 8, fontWeight: 500, fontSize: 13, color: '#a9b7c6' }}>背景颜色（{bgColors.length} 种）</label>
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(10, 1fr)', gap: 4 }}>
-              {bgColors.map(c => (
-                <button
-                  key={c.value}
-                  title={c.name}
-                  onClick={() => handleBgColorChange(c.value)}
-                  style={{
-                    width: '100%', aspectRatio: '1', borderRadius: 4,
-                    border: readerSettings.backgroundColor === c.value ? '2px solid #007acc' : '2px solid transparent',
-                    background: c.value, cursor: 'pointer', transition: 'all 0.2s', padding: 0,
-                  }}
+                启用自动翻页
+                {localAutoPageEnabled && (
+                  <span style={{ fontSize: 11, color: autoPaused ? '#d7ba7d' : '#4CAF50', marginLeft: 6 }}>
+                    {autoPaused ? '已暂停（面板/失焦）' : `下次 ${autoCountdown}s`}
+                  </span>
+                )}
+              </label>
+              <label style={{ display: 'block', margin: '12px 0 6px', fontWeight: 500, fontSize: 12, color: '#a9b7c6' }}>翻页间隔</label>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                <input type="range" min="5" max="120" step="5" value={localAutoPageInterval}
+                  onChange={e => handleAutoPageIntervalChange(Number(e.target.value))}
+                  style={{ flex: 1, accentColor: '#007acc' }}
                 />
-              ))}
+                <span style={{ fontSize: 12, color: '#007acc', fontFamily: 'monospace', minWidth: 40, textAlign: 'right' }}>{localAutoPageInterval}s</span>
+              </div>
+              <div style={{ marginTop: 8, fontSize: 11, lineHeight: 1.6, color: '#808080' }}>
+                章节末自动进入下一章；手动翻页、滚动、跳章或到达全书末尾会停止；切后台/失焦时暂停。
+              </div>
             </div>
-          </div>
+          </details>
 
-          {/* 阅读模式切换 */}
-          <div style={{ padding: '12px 16px', borderBottom: '1px solid #3c3c3c' }}>
-            <label style={{ display: 'block', marginBottom: 8, fontWeight: 500, fontSize: 13, color: '#a9b7c6' }}>阅读模式</label>
-            <div style={{ display: 'flex', gap: 12 }}>
-              {[
-                { value: 'scroll', label: '滚动' },
-                { value: 'single', label: '单页' },
-                { value: 'double', label: '双页' },
-              ].map(mode => (
-                <label key={mode.value} style={{ display: 'flex', alignItems: 'center', gap: 4, cursor: 'pointer', fontSize: 13, color: '#a9b7c6' }}>
-                  <input
-                    type="radio" name="pageMode" checked={localPageMode === mode.value}
-                    onChange={() => handlePageModeChange(mode.value)}
+          {/* 3. 字体与排版 */}
+          <details open style={{ borderBottom: '1px solid #3c3c3c' }}>
+            <summary style={{ padding: '10px 16px', cursor: 'pointer', fontSize: 13, color: '#a9b7c6' }}>字体与排版</summary>
+            <div style={{ padding: '0 16px 12px' }}>
+              <label style={{ display: 'block', marginBottom: 6, fontWeight: 500, fontSize: 12, color: '#a9b7c6' }}>字体大小</label>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                <input type="range" min="12" max="32" value={localFontSize}
+                  onChange={e => handleFontSizeChange(Number(e.target.value))}
+                  style={{ flex: 1, accentColor: '#007acc' }}
+                />
+                <span style={{ fontSize: 12, color: '#007acc', fontFamily: 'monospace', minWidth: 36, textAlign: 'right' }}>{localFontSize}px</span>
+              </div>
+
+              <label style={{ display: 'block', margin: '10px 0 6px', fontWeight: 500, fontSize: 12, color: '#a9b7c6' }}>行高</label>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                <input type="range" min="1.2" max="3" step="0.1" value={localLineHeight}
+                  onChange={e => handleLineHeightChange(Number(e.target.value))}
+                  style={{ flex: 1, accentColor: '#007acc' }}
+                />
+                <span style={{ fontSize: 12, color: '#007acc', fontFamily: 'monospace', minWidth: 36, textAlign: 'right' }}>{localLineHeight.toFixed(1)}</span>
+              </div>
+
+              <label style={{ display: 'block', margin: '10px 0 6px', fontWeight: 500, fontSize: 12, color: '#a9b7c6' }}>段落间距</label>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                <input type="range" min="0" max="40" step="2" value={localParagraphSpacing}
+                  onChange={e => handleParagraphSpacingChange(Number(e.target.value))}
+                  style={{ flex: 1, accentColor: '#007acc' }}
+                />
+                <span style={{ fontSize: 12, color: '#007acc', fontFamily: 'monospace', minWidth: 36, textAlign: 'right' }}>{localParagraphSpacing}px</span>
+              </div>
+
+              <label style={{ display: 'block', margin: '10px 0 6px', fontWeight: 500, fontSize: 12, color: '#a9b7c6' }}>页边距</label>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                <input type="range" min="0" max="80" step="4" value={localPageMargin}
+                  onChange={e => handlePageMarginChange(Number(e.target.value))}
+                  style={{ flex: 1, accentColor: '#007acc' }}
+                />
+                <span style={{ fontSize: 12, color: '#007acc', fontFamily: 'monospace', minWidth: 36, textAlign: 'right' }}>{localPageMargin}px</span>
+              </div>
+
+              <label style={{ display: 'block', margin: '10px 0 6px', fontWeight: 500, fontSize: 12, color: '#a9b7c6' }}>字体</label>
+              <select
+                value={localFontFamily}
+                onChange={e => handleFontFamilyChange(e.target.value)}
+                style={{
+                  width: '100%', height: 32, padding: '0 8px',
+                  background: '#1e1e1e', border: '1px solid #3c3c3c', borderRadius: 4,
+                  color: '#a9b7c6', fontSize: 12, outline: 'none', cursor: 'pointer',
+                }}
+              >
+                {fonts.map(f => (
+                  <option key={f.id} value={f.id} style={{ background: '#1e1e1e', color: '#a9b7c6' }}>{f.name}</option>
+                ))}
+              </select>
+            </div>
+          </details>
+
+          {/* 4. 颜色与外观 */}
+          <details open style={{ borderBottom: '1px solid #3c3c3c' }}>
+            <summary style={{ padding: '10px 16px', cursor: 'pointer', fontSize: 13, color: '#a9b7c6' }}>颜色与外观</summary>
+            <div style={{ padding: '0 16px 12px' }}>
+              <label style={{ display: 'block', marginBottom: 6, fontWeight: 500, fontSize: 12, color: '#a9b7c6' }}>羊皮纸质感</label>
+              <button
+                onClick={() => handleThemeChange('parchment')}
+                style={{
+                  width: '100%', padding: '8px 10px', borderRadius: 4, cursor: 'pointer',
+                  display: 'flex', alignItems: 'center', gap: 8, fontSize: 12,
+                  background: 'linear-gradient(135deg, #F1E4C6 0%, #E2CCA2 55%, #D3B98B 100%)',
+                  color: '#3E2C1C',
+                  border: localThemeId === 'parchment' ? '2px solid #007acc' : '1px solid #b9a176',
+                }}
+              >
+                <span style={{ width: 14, height: 14, borderRadius: 2, background: 'linear-gradient(135deg, #F7EDD5, #C9AE7E)', border: '1px solid #b9a176' }} />
+                羊皮纸质感
+                {localThemeId === 'parchment' && <span style={{ marginLeft: 'auto', fontSize: 11 }}>已启用</span>}
+              </button>
+              <div style={{ marginTop: 6, fontSize: 11, lineHeight: 1.6, color: '#808080' }}>
+                作为基础层主题预设；点任意自定义背景色会自动退出羊皮纸，避免纹理叠在自定义底色上。
+              </div>
+
+              <label style={{ display: 'block', margin: '10px 0 6px', fontWeight: 500, fontSize: 12, color: '#a9b7c6' }}>文字颜色</label>
+              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                {textColors.map(c => (
+                  <button
+                    key={c.value}
+                    title={c.name}
+                    onClick={() => handleTextColorChange(c.value)}
+                    style={{
+                      width: 32, height: 32, borderRadius: 4, border: readerSettings.textColor === c.value ? '2px solid #007acc' : '2px solid transparent',
+                      background: c.value, cursor: 'pointer', transition: 'all 0.2s',
+                    }}
+                  />
+                ))}
+              </div>
+
+              <label style={{ display: 'block', margin: '10px 0 6px', fontWeight: 500, fontSize: 12, color: '#a9b7c6' }}>背景颜色（{bgColors.length} 种，基础层）</label>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(10, 1fr)', gap: 4 }}>
+                {bgColors.map(c => (
+                  <button
+                    key={c.value}
+                    title={c.name}
+                    onClick={() => handleBgColorChange(c.value)}
+                    style={{
+                      width: '100%', aspectRatio: '1', borderRadius: 4,
+                      border: readerSettings.backgroundColor === c.value ? '2px solid #007acc' : '2px solid transparent',
+                      background: c.value, cursor: 'pointer', transition: 'all 0.2s', padding: 0,
+                    }}
+                  />
+                ))}
+              </div>
+              <div style={{ marginTop: 8, fontSize: 11, color: '#808080' }}>
+                当前生效：{appearanceLabel}；护眼/星空/代码伪装会覆盖基础层
+              </div>
+
+              <label style={{ display: 'block', margin: '10px 0 6px', fontWeight: 500, fontSize: 12, color: '#a9b7c6' }}>主题（基础配色预设）</label>
+              <select
+                value={localThemeId}
+                onChange={e => handleThemeChange(e.target.value)}
+                style={{
+                  width: '100%', height: 32, padding: '0 8px',
+                  background: '#1e1e1e', border: '1px solid #3c3c3c', borderRadius: 4,
+                  color: '#a9b7c6', fontSize: 12, outline: 'none', cursor: 'pointer',
+                }}
+              >
+                {localThemeId === 'custom' && (
+                  <option value="custom" style={{ background: '#1e1e1e', color: '#a9b7c6' }}>自定义背景</option>
+                )}
+                {themes.map(t => (
+                  <option key={t.id} value={t.id} style={{ background: '#1e1e1e', color: '#a9b7c6' }}>{t.name}</option>
+                ))}
+              </select>
+
+              <div style={{ marginTop: 12 }}>
+                <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13, color: '#a9b7c6' }}>
+                  <input type="checkbox" checked={localEyeCareMode}
+                    onChange={e => handleEyeCareToggle(e.target.checked)}
                     style={{ accentColor: '#007acc' }}
                   />
-                  {mode.label}
+                  护眼模式
+                  <span style={{ fontSize: 11, color: '#808080', marginLeft: 6 }}>与星空互斥</span>
                 </label>
-              ))}
+              </div>
+              <div style={{ marginTop: 8 }}>
+                <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13, color: '#a9b7c6' }}>
+                  <input type="checkbox" checked={localStarfieldMode}
+                    onChange={e => handleStarfieldToggle(e.target.checked)}
+                    style={{ accentColor: '#007acc' }}
+                  />
+                  星空背景
+                  <span style={{ fontSize: 11, color: '#808080', marginLeft: 6 }}>与护眼互斥</span>
+                </label>
+              </div>
+              <div style={{ marginTop: 8 }}>
+                <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13, color: '#a9b7c6' }}>
+                  <input type="checkbox" checked={localCodeMode}
+                    onChange={e => handleCodeModeToggle(e.target.checked)}
+                    style={{ accentColor: '#007acc' }}
+                  />
+                  代码伪装模式
+                  <span style={{ fontSize: 11, color: '#808080', marginLeft: 6 }}>优先级最高</span>
+                </label>
+              </div>
             </div>
-          </div>
+          </details>
 
-          {/* 护眼模式 */}
-          <div style={{ padding: '12px 16px', borderBottom: '1px solid #3c3c3c' }}>
-            <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13, color: '#a9b7c6' }}>
-              <input
-                type="checkbox" checked={localEyeCareMode}
-                onChange={e => handleEyeCareToggle(e.target.checked)}
-                style={{ accentColor: '#007acc' }}
-              />
-              护眼模式
-              <span style={{ fontSize: 12, color: '#808080', marginLeft: 8 }}>（减少蓝光，保护眼睛）</span>
-            </label>
-          </div>
+          {/* 5. 显示 */}
+          <details open style={{ borderBottom: '1px solid #3c3c3c' }}>
+            <summary style={{ padding: '10px 16px', cursor: 'pointer', fontSize: 13, color: '#a9b7c6' }}>显示</summary>
+            <div style={{ padding: '0 16px 12px' }}>
+              <label style={{ display: 'block', marginBottom: 6, fontWeight: 500, fontSize: 12, color: '#a9b7c6' }}>亮度</label>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                <input type="range" min="30" max="100" step="5" value={localBrightness}
+                  onChange={e => handleBrightnessChange(Number(e.target.value))}
+                  style={{ flex: 1, accentColor: '#007acc' }}
+                />
+                <span style={{ fontSize: 12, color: '#007acc', fontFamily: 'monospace', minWidth: 40, textAlign: 'right' }}>{localBrightness}%</span>
+              </div>
+              <div style={{ marginTop: 6, fontSize: 11, color: '#808080' }}>仅调暗阅读区，不影响设置面板</div>
+            </div>
+          </details>
 
-          {/* 星空背景模式 */}
-          <div style={{ padding: '12px 16px', borderBottom: '1px solid #3c3c3c' }}>
-            <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13, color: '#a9b7c6' }}>
-              <input
-                type="checkbox" checked={localStarfieldMode}
-                onChange={e => handleStarfieldToggle(e.target.checked)}
-                style={{ accentColor: '#007acc' }}
-              />
-              星空背景
-              <span style={{ fontSize: 12, color: '#808080', marginLeft: 8 }}>（深空星海，沉浸阅读）</span>
-            </label>
-          </div>
-
-          {/* 主题选择 */}
-          <div style={{ padding: '12px 16px', borderBottom: '1px solid #3c3c3c' }}>
-            <label style={{ display: 'block', marginBottom: 8, fontWeight: 500, fontSize: 13, color: '#a9b7c6' }}>主题</label>
-            <select
-              value={localThemeId}
-              onChange={e => handleThemeChange(e.target.value)}
-              style={{
-                width: '100%', height: 32, padding: '0 8px',
-                background: '#1e1e1e', border: '1px solid #3c3c3c', borderRadius: 4,
-                color: '#a9b7c6', fontSize: 12, outline: 'none', cursor: 'pointer',
-              }}
-            >
-              {themes.map(t => (
-                <option key={t.id} value={t.id} style={{ background: '#1e1e1e', color: '#a9b7c6' }}>{t.name}</option>
-              ))}
-            </select>
-          </div>
-
-          {/* 代码伪装模式 */}
-          <div style={{ padding: '12px 16px', borderBottom: '1px solid #3c3c3c' }}>
-            <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13, color: '#a9b7c6' }}>
-              <input
-                type="checkbox" checked={localCodeMode}
-                onChange={e => handleCodeModeToggle(e.target.checked)}
-                style={{ accentColor: '#007acc' }}
-              />
-              代码伪装模式
-              <span style={{ fontSize: 12, color: '#808080', marginLeft: 8 }}>（适合上班摸鱼）</span>
-            </label>
-          </div>
-
-          {/* 快捷键提示 */}
-          <div style={{ padding: '12px 16px', borderTop: '1px solid #3c3c3c' }}>
-            <div style={{ fontSize: 12, color: '#808080', marginBottom: 8 }}>快捷键</div>
-            <div style={{ display: 'grid', gridTemplateColumns: 'auto 1fr', gap: '4px 12px', fontSize: 11, color: '#808080' }}>
+          {/* 6. 快捷键提示 */}
+          <details style={{ borderTop: '1px solid #3c3c3c' }}>
+            <summary style={{ padding: '10px 16px', cursor: 'pointer', fontSize: 13, color: '#a9b7c6' }}>快捷键</summary>
+            <div style={{ padding: '0 16px 12px', display: 'grid', gridTemplateColumns: 'auto 1fr', gap: '4px 12px', fontSize: 11, color: '#808080' }}>
               <kbd style={{ display: 'inline-block', padding: '2px 6px', fontSize: 11, fontWeight: 600, color: '#a9b7c6', background: '#3c3c3c', border: '1px solid #5a5a5a', borderRadius: 4, fontFamily: 'monospace' }}>←</kbd><span>上一页</span>
               <kbd style={{ display: 'inline-block', padding: '2px 6px', fontSize: 11, fontWeight: 600, color: '#a9b7c6', background: '#3c3c3c', border: '1px solid #5a5a5a', borderRadius: 4, fontFamily: 'monospace' }}>→</kbd><span>下一页</span>
+              <kbd style={{ display: 'inline-block', padding: '2px 6px', fontSize: 11, fontWeight: 600, color: '#a9b7c6', background: '#3c3c3c', border: '1px solid #5a5a5a', borderRadius: 4, fontFamily: 'monospace' }}>空格/PageDown</kbd><span>下一页</span>
+              <kbd style={{ display: 'inline-block', padding: '2px 6px', fontSize: 11, fontWeight: 600, color: '#a9b7c6', background: '#3c3c3c', border: '1px solid #5a5a5a', borderRadius: 4, fontFamily: 'monospace' }}>PageUp</kbd><span>上一页</span>
               <kbd style={{ display: 'inline-block', padding: '2px 6px', fontSize: 11, fontWeight: 600, color: '#a9b7c6', background: '#3c3c3c', border: '1px solid #5a5a5a', borderRadius: 4, fontFamily: 'monospace' }}>B</kbd><span>添加书签</span>
               <kbd style={{ display: 'inline-block', padding: '2px 6px', fontSize: 11, fontWeight: 600, color: '#a9b7c6', background: '#3c3c3c', border: '1px solid #5a5a5a', borderRadius: 4, fontFamily: 'monospace' }}>F11</kbd><span>全屏</span>
               <kbd style={{ display: 'inline-block', padding: '2px 6px', fontSize: 11, fontWeight: 600, color: '#a9b7c6', background: '#3c3c3c', border: '1px solid #5a5a5a', borderRadius: 4, fontFamily: 'monospace' }}>Ctrl+Shift+C</kbd><span>代码伪装</span>
@@ -1612,7 +2350,7 @@ export default function NovelReader() {
               <kbd style={{ display: 'inline-block', padding: '2px 6px', fontSize: 11, fontWeight: 600, color: '#a9b7c6', background: '#3c3c3c', border: '1px solid #5a5a5a', borderRadius: 4, fontFamily: 'monospace' }}>Esc</kbd><span>关闭面板/退出伪装</span>
               <kbd style={{ display: 'inline-block', padding: '2px 6px', fontSize: 11, fontWeight: 600, color: '#a9b7c6', background: '#3c3c3c', border: '1px solid #5a5a5a', borderRadius: 4, fontFamily: 'monospace' }}>双击</kbd><span>切换代码伪装</span>
             </div>
-          </div>
+          </details>
         </div>
       )}
 

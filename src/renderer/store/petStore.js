@@ -2,6 +2,16 @@ import { create } from 'zustand'
 
 const PET_KEY = 'nexus-pet'
 const PET_LS_KEY = 'nexus-notes-pet'
+// 显示模式单独同步持久化：避免与异步加载的宠物数据互相覆盖
+const PET_DISPLAY_LS_KEY = 'nexus-notes-pet-display'
+
+function readStoredDisplayMode() {
+  try {
+    const mode = localStorage.getItem(PET_DISPLAY_LS_KEY)
+    if (mode === 'visible' || mode === 'hidden' || mode === 'closed') return mode
+  } catch {}
+  return 'visible'
+}
 
 // 持久化工具
 function hasElectronStore() {
@@ -66,6 +76,8 @@ const defaultPet = {
   totalPlays: 0,
   totalPets: 0,
   skin: 'cyan',
+  // visible：正常显示；hidden：收起到右侧小胶囊（不销毁）；closed：彻底不渲染并停定时器
+  displayMode: 'visible',
   accessories: [],
   unlockedSkins: ['cyan'],
   unlockedPets: ['star', 'dragon', 'tiger', 'bird', 'turtle', 'qilin', 'azure_dragon', 'white_tiger', 'vermilion_bird', 'black_tortoise'],
@@ -125,7 +137,8 @@ const usePetStore = create((set, get) => {
   }
 
   return {
-    pet: { ...defaultPet },
+    pet: { ...defaultPet, displayMode: readStoredDisplayMode() },
+    displayMode: readStoredDisplayMode(),
     panelOpen: false,
     _loaded: false,
 
@@ -136,9 +149,33 @@ const usePetStore = create((set, get) => {
       if (!pet) {
         pet = Object.assign({}, defaultPet, { lastFed: Date.now(), lastPlayed: Date.now(), lastRested: Date.now() })
       }
-      set({ pet: pet, _loaded: true })
+      // 显示模式以独立同步存储为准；迁移旧数据时才使用 pet 里的值
+      var hasStoredMode = false
+      try { hasStoredMode = !!localStorage.getItem(PET_DISPLAY_LS_KEY) } catch {}
+      if (hasStoredMode) {
+        pet.displayMode = readStoredDisplayMode()
+      } else if (['visible', 'hidden', 'closed'].indexOf(pet.displayMode) === -1) {
+        pet.displayMode = 'visible'
+      } else {
+        try { localStorage.setItem(PET_DISPLAY_LS_KEY, pet.displayMode) } catch {}
+      }
+      set({ pet: pet, displayMode: pet.displayMode, _loaded: true })
       savePet(pet)
-      startDecay()
+      if (pet.displayMode !== 'closed') startDecay()
+    },
+
+    // 显示 / 隐藏 / 关闭：隐藏只收起（继续保留状态），关闭停止定时器
+    setDisplayMode: function (mode) {
+      if (['visible', 'hidden', 'closed'].indexOf(mode) === -1) return
+      try { localStorage.setItem(PET_DISPLAY_LS_KEY, mode) } catch {}
+      var updated = Object.assign({}, get().pet, { displayMode: mode })
+      set({ pet: updated, displayMode: mode, panelOpen: mode === 'visible' ? get().panelOpen : false })
+      savePet(updated)
+      if (mode === 'closed') {
+        get()._cleanup()
+      } else if (get()._loaded) {
+        startDecay()
+      }
     },
 
     togglePanel: function () { set(function (s) { return { panelOpen: !s.panelOpen } }) },

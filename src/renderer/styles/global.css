@@ -446,9 +446,228 @@ html, body, #root {
   to { transform: none; opacity: 1; }
 }
 
-/* ===== 小说阅读器进度条辉光 ===== */
+/* ===== 阅读器进度条辉光 ===== */
 .novel-progress-fill {
   box-shadow: 0 0 6px var(--glow);
+}
+
+/* ===== 羊皮纸旧化纹理（仅基础层主题生效） ===== */
+/* 色斑 / 受光 / 折痕 / 边缘暗角均由不规则渐变构成，避免规则的重复条纹 */
+.reader-parchment-texture {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  background-color: transparent;
+  background-image:
+    /* 不均匀的陈旧色斑（偏移位置 + 不同半径，避免对称感） */
+    radial-gradient(ellipse 46% 32% at 13% 8%, rgba(122, 86, 42, 0.16) 0%, rgba(122, 86, 42, 0) 100%),
+    radial-gradient(ellipse 38% 28% at 87% 79%, rgba(108, 72, 34, 0.19) 0%, rgba(108, 72, 34, 0) 100%),
+    radial-gradient(ellipse 30% 24% at 74% 6%, rgba(150, 108, 58, 0.12) 0%, rgba(150, 108, 58, 0) 100%),
+    radial-gradient(ellipse 28% 22% at 19% 93%, rgba(110, 74, 36, 0.13) 0%, rgba(110, 74, 36, 0) 100%),
+    radial-gradient(ellipse 16% 12% at 58% 63%, rgba(96, 64, 30, 0.07) 0%, rgba(96, 64, 30, 0) 100%),
+    /* 中央提亮，模拟纸张受光 */
+    radial-gradient(ellipse 70% 55% at 50% 46%, rgba(255, 249, 232, 0.32) 0%, rgba(255, 249, 232, 0) 100%),
+    /* 两条不规则的轻微折痕（角度与位置都不对称） */
+    linear-gradient(104deg, transparent 41.5%, rgba(92, 62, 30, 0.055) 42.3%, rgba(255, 250, 235, 0.20) 42.9%, transparent 44.2%),
+    linear-gradient(76deg, transparent 67.5%, rgba(92, 62, 30, 0.045) 68.4%, rgba(255, 250, 235, 0.16) 69%, transparent 70.3%),
+    /* 四边略深 */
+    radial-gradient(ellipse at center, rgba(0, 0, 0, 0) 48%, rgba(74, 50, 24, 0.24) 100%);
+  mix-blend-mode: multiply;
+  contain: paint;
+}
+
+/* SVG feTurbulence 细纤维/纸浆颗粒层：静态渲染，滚动时不重绘 */
+.reader-parchment-noise {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  mix-blend-mode: multiply;
+  opacity: 0.85;
+  contain: paint;
+}
+
+/* ===== 翻页动效：仿真翻书 ===== */
+/* 620ms：12% 缓起 → 45%~78% 加速 → 100% 收尾，能看清“一页被翻过去”的全过程 */
+:root {
+  --reader-fx-book-dur: 620ms;
+  --reader-fx-book-ease: cubic-bezier(0.52, 0.02, 0.24, 1);
+}
+
+@keyframes readerBookOutLeft {
+  0% {
+    transform: perspective(1400px) rotateY(0deg) rotateX(0.8deg);
+    box-shadow: 0 0 0 rgba(0, 0, 0, 0);
+  }
+  12% {
+    transform: perspective(1400px) rotateY(-8deg) rotateX(1.2deg);
+    box-shadow: 10px 4px 18px rgba(0, 0, 0, 0.18);
+  }
+  45% {
+    transform: perspective(1400px) rotateY(-46deg) rotateX(1.6deg);
+    box-shadow: 28px 8px 34px rgba(0, 0, 0, 0.30);
+  }
+  78% {
+    transform: perspective(1400px) rotateY(-92deg) rotateX(0.8deg);
+    box-shadow: 38px 10px 42px rgba(0, 0, 0, 0.40);
+  }
+  100% {
+    transform: perspective(1400px) rotateY(-112deg) rotateX(0deg);
+    box-shadow: 44px 12px 48px rgba(0, 0, 0, 0.42);
+    opacity: 0.12;
+  }
+}
+
+@keyframes readerBookOutRight {
+  0% {
+    transform: perspective(1400px) rotateY(0deg) rotateX(0.8deg);
+    box-shadow: 0 0 0 rgba(0, 0, 0, 0);
+  }
+  12% {
+    transform: perspective(1400px) rotateY(8deg) rotateX(1.2deg);
+    box-shadow: -10px 4px 18px rgba(0, 0, 0, 0.18);
+  }
+  45% {
+    transform: perspective(1400px) rotateY(46deg) rotateX(1.6deg);
+    box-shadow: -28px 8px 34px rgba(0, 0, 0, 0.30);
+  }
+  78% {
+    transform: perspective(1400px) rotateY(92deg) rotateX(0.8deg);
+    box-shadow: -38px 10px 42px rgba(0, 0, 0, 0.40);
+  }
+  100% {
+    transform: perspective(1400px) rotateY(112deg) rotateX(0deg);
+    box-shadow: -44px 12px 48px rgba(0, 0, 0, 0.42);
+    opacity: 0.12;
+  }
+}
+
+/* 页缘阴影：离场时逐步压暗，营造翻卷厚度 */
+@keyframes readerBookShadeIn {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+/* 卷曲明暗 + 背面反光：先亮后暗，模拟纸页翻到一半时背面受光变化 */
+@keyframes readerBookCurlIn {
+  0% { opacity: 0; }
+  30% { opacity: 0.55; }
+  70% { opacity: 0.9; }
+  100% { opacity: 0.72; }
+}
+
+.reader-fx-book-single-next,
+.reader-fx-book-double-next {
+  transform-origin: left center;
+  backface-visibility: visible;
+  animation: readerBookOutLeft var(--reader-fx-book-dur) var(--reader-fx-book-ease) forwards;
+  will-change: transform, box-shadow, opacity;
+}
+
+.reader-fx-book-single-prev,
+.reader-fx-book-double-prev {
+  transform-origin: right center;
+  backface-visibility: visible;
+  animation: readerBookOutRight var(--reader-fx-book-dur) var(--reader-fx-book-ease) forwards;
+  will-change: transform, box-shadow, opacity;
+}
+
+/* 卷曲面：高光沿折角移动，背面逐渐变暗 */
+.reader-fx-book-single-next::before,
+.reader-fx-book-double-next::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background:
+    radial-gradient(ellipse 120% 90% at 100% 50%, rgba(255, 255, 255, 0.30) 0%, rgba(255, 255, 255, 0) 34%),
+    linear-gradient(100deg, rgba(255, 255, 255, 0.16) 0%, rgba(255, 255, 255, 0) 22%, rgba(0, 0, 0, 0.12) 58%, rgba(0, 0, 0, 0.42) 100%);
+  animation: readerBookCurlIn var(--reader-fx-book-dur) var(--reader-fx-book-ease) forwards;
+}
+
+.reader-fx-book-single-prev::before,
+.reader-fx-book-double-prev::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background:
+    radial-gradient(ellipse 120% 90% at 0% 50%, rgba(255, 255, 255, 0.30) 0%, rgba(255, 255, 255, 0) 34%),
+    linear-gradient(260deg, rgba(255, 255, 255, 0.16) 0%, rgba(255, 255, 255, 0) 22%, rgba(0, 0, 0, 0.12) 58%, rgba(0, 0, 0, 0.42) 100%);
+  animation: readerBookCurlIn var(--reader-fx-book-dur) var(--reader-fx-book-ease) forwards;
+}
+
+/* 翻页时投在下方纸面的页边阴影 */
+.reader-fx-book-single-next::after,
+.reader-fx-book-double-next::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background: linear-gradient(90deg, rgba(0, 0, 0, 0) 48%, rgba(0, 0, 0, 0.42) 100%);
+  animation: readerBookShadeIn var(--reader-fx-book-dur) ease-in forwards;
+}
+
+.reader-fx-book-single-prev::after,
+.reader-fx-book-double-prev::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background: linear-gradient(270deg, rgba(0, 0, 0, 0) 48%, rgba(0, 0, 0, 0.42) 100%);
+  animation: readerBookShadeIn var(--reader-fx-book-dur) ease-in forwards;
+}
+
+/* ===== 翻页动效：横向 / 纵向滑动 ===== */
+@keyframes readerSlideNext {
+  from { transform: translateX(0); opacity: 1; }
+  to { transform: translateX(-100%); opacity: 0.9; }
+}
+@keyframes readerSlidePrev {
+  from { transform: translateX(0); opacity: 1; }
+  to { transform: translateX(100%); opacity: 0.9; }
+}
+@keyframes readerVerticalNext {
+  from { transform: translateY(0); opacity: 1; }
+  to { transform: translateY(-100%); opacity: 0.9; }
+}
+@keyframes readerVerticalPrev {
+  from { transform: translateY(0); opacity: 1; }
+  to { transform: translateY(100%); opacity: 0.9; }
+}
+
+.reader-fx-slide-next {
+  animation: readerSlideNext 0.3s ease-in forwards;
+  will-change: transform;
+}
+.reader-fx-slide-prev {
+  animation: readerSlidePrev 0.3s ease-in forwards;
+  will-change: transform;
+}
+.reader-fx-vertical-next {
+  animation: readerVerticalNext 0.3s ease-in forwards;
+  will-change: transform;
+}
+.reader-fx-vertical-prev {
+  animation: readerVerticalPrev 0.3s ease-in forwards;
+  will-change: transform;
+}
+
+/* 低性能/减少动态效果偏好：自动关闭翻页动效 */
+@media (prefers-reduced-motion: reduce) {
+  .reader-fx-book-single-next,
+  .reader-fx-book-single-prev,
+  .reader-fx-book-double-next,
+  .reader-fx-book-double-prev,
+  .reader-fx-slide-next,
+  .reader-fx-slide-prev,
+  .reader-fx-vertical-next,
+  .reader-fx-vertical-prev {
+    display: none !important;
+  }
 }
 
 /* ===== 双向链接 wiki-link ===== */

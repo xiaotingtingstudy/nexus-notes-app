@@ -53,7 +53,7 @@ function glowBorder(glow, alpha) { return glow + alpha + ')' }
 export default function Pet() {
   const {
     pet, panelOpen, togglePanel, setPanelOpen,
-    stroke, feed, play, rest, setSkin, setName, clearMessages, switchPetType, _init,
+    stroke, feed, play, rest, setSkin, setName, clearMessages, switchPetType, _init, setDisplayMode,
   } = usePetStore()
 
   // 初始化宠物持久化数据
@@ -62,6 +62,7 @@ export default function Pet() {
   const petType = pet.petType || 'star'
   const typeSkin = PET_TYPE_SKINS[petType]
   const skin = typeSkin || SKIN_COLORS[pet.skin] || SKIN_COLORS.cyan
+  const displayMode = pet.displayMode || 'visible'
   const [bubbleText, setBubbleText] = useState('')
   const [bounceAnim, setBounceAnim] = useState(false)
   const [sparkles, setSparkles] = useState([])
@@ -80,8 +81,9 @@ export default function Pet() {
   const petRef = useRef(null)
   const sparklesRef = useRef([])
 
-  // 随机对话
+  // 随机对话（隐藏/关闭时不跑定时器）
   useEffect(() => {
+    if (displayMode !== 'visible') { setBubbleText(''); return }
     if (pet.mood === 'sleeping') { setBubbleText(MOOD_TEXTS.sleeping[0]); return }
     const texts = MOOD_TEXTS[pet.mood] || MOOD_TEXTS.idle
     setBubbleText(texts[Math.floor(Math.random() * texts.length)])
@@ -90,10 +92,11 @@ export default function Pet() {
       setBubbleText(t[Math.floor(Math.random() * t.length)])
     }, 6000)
     return () => clearInterval(i)
-  }, [pet.mood])
+  }, [pet.mood, displayMode])
 
-  // 眼睛跟随
+  // 眼睛跟随（隐藏/关闭时不监听鼠标）
   useEffect(() => {
+    if (displayMode !== 'visible') return
     const h = e => {
       if (!petRef.current) return
       const r = petRef.current.getBoundingClientRect()
@@ -104,7 +107,7 @@ export default function Pet() {
     }
     window.addEventListener('mousemove', h)
     return () => window.removeEventListener('mousemove', h)
-  }, [])
+  }, [displayMode])
 
   // 闪光
   const addSparkles = (count = 8) => {
@@ -140,6 +143,7 @@ export default function Pet() {
   }, [draggingPet])
   const handlePetDragEnd = useCallback(() => setDraggingPet(false), [])
   useEffect(() => {
+    if (displayMode !== 'visible') return
     window.addEventListener('mousemove', handlePetDragMove)
     window.addEventListener('mouseup', handlePetDragEnd)
     window.addEventListener('touchmove', handlePetDragMove, { passive: false })
@@ -150,7 +154,7 @@ export default function Pet() {
       window.removeEventListener('touchmove', handlePetDragMove)
       window.removeEventListener('touchend', handlePetDragEnd)
     }
-  }, [handlePetDragMove, handlePetDragEnd])
+  }, [handlePetDragMove, handlePetDragEnd, displayMode])
 
   // ===== 接收食物喂食 =====
   const handleDropOnPet = (foodType, foodColor) => {
@@ -213,6 +217,7 @@ export default function Pet() {
   }, [dragFood, petPos])
 
   useEffect(() => {
+    if (displayMode !== 'visible') return
     window.addEventListener('mousemove', moveFoodDrag)
     window.addEventListener('mouseup', endFoodDrag)
     window.addEventListener('touchmove', moveFoodDrag, { passive: false })
@@ -223,10 +228,36 @@ export default function Pet() {
       window.removeEventListener('touchmove', moveFoodDrag)
       window.removeEventListener('touchend', endFoodDrag)
     }
-  }, [moveFoodDrag, endFoodDrag])
+  }, [moveFoodDrag, endFoodDrag, displayMode])
 
   const isDivine = petType === 'azure_dragon' || petType === 'white_tiger' || petType === 'vermilion_bird' || petType === 'black_tortoise' || petType === 'qilin'
   const floatAnim = pet.mood === 'sleeping' ? 'petSleep' : pet.mood === 'happy' ? 'petHappy' : 'petFloat'
+
+  // 关闭：彻底不渲染（定时器/监听已在上方 effect 中停掉，store 衰减也已停止）
+  if (displayMode === 'closed') return null
+
+  // 隐藏：只收起成右侧小胶囊，保留状态与数据，点击即可展开
+  if (displayMode === 'hidden') {
+    return (
+      <button
+        data-pet-launcher="true"
+        onClick={() => setDisplayMode('visible')}
+        title="展开神兽宠物"
+        style={{
+          position: 'fixed', right: 0, top: '40%', zIndex: 9999,
+          width: 30, height: 56, padding: 0, cursor: 'pointer',
+          writingMode: 'vertical-rl', letterSpacing: 2,
+          background: 'rgba(10,14,23,0.72)', color: skin.body,
+          border: '1px solid ' + skin.body, borderRight: 'none',
+          borderRadius: '10px 0 0 10px', fontSize: 12,
+          fontFamily: "'Rajdhani',sans-serif",
+          boxShadow: '0 0 14px ' + glowFill(skin.glow, 0.2),
+        }}
+      >
+        宠物
+      </button>
+    )
+  }
 
   return (
     <>
@@ -346,8 +377,8 @@ export default function Pet() {
           {pet.name} Lv.{pet.level}
         </div>
 
-        {/* 面板开关 */}
-        <div style={{ textAlign: 'center' }}>
+        {/* 面板开关 + 快捷隐藏 */}
+        <div style={{ textAlign: 'center', display: 'flex', justifyContent: 'center', gap: 6 }}>
           <button
             onClick={e => { e.stopPropagation(); togglePanel() }}
             style={{
@@ -357,6 +388,17 @@ export default function Pet() {
             }}
           >
             {panelOpen ? '收起' : '互动'}
+          </button>
+          <button
+            onClick={e => { e.stopPropagation(); setDisplayMode('hidden') }}
+            title="只收起宠物，状态保留；可在左侧边栏或右侧小胶囊恢复"
+            style={{
+              background: 'rgba(10,14,23,0.8)', border: '1px solid var(--border)',
+              borderRadius: 8, padding: '3px 10px', cursor: 'pointer',
+              color: 'var(--muted-fg)', fontSize: 11, fontFamily: "'Rajdhani',sans-serif",
+            }}
+          >
+            隐藏
           </button>
         </div>
       </div>
@@ -386,6 +428,32 @@ export default function Pet() {
             </div>
             <button onClick={e => { e.stopPropagation(); setPanelOpen(false) }}
               style={{ background: 'none', border: 'none', color: 'var(--muted-fg)', cursor: 'pointer', fontSize: 18, padding: 4 }}>×</button>
+          </div>
+
+          {/* 显示控制：隐藏只收起，关闭彻底停止渲染 */}
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6, padding: '8px 18px', borderBottom: '1px solid var(--border)' }}>
+            <span style={{ fontSize: 11, color: 'var(--muted-fg)', marginRight: 2 }}>宠物显示</span>
+            {[
+              { value: 'visible', label: '显示' },
+              { value: 'hidden', label: '隐藏' },
+              { value: 'closed', label: '关闭' },
+            ].map(item => (
+              <button
+                key={item.value}
+                onClick={e => { e.stopPropagation(); setDisplayMode(item.value) }}
+                title={item.value === 'hidden' ? '收起到右侧小胶囊，状态保留' : item.value === 'closed' ? '停止动画与定时器，完全不渲染' : '正常显示'}
+                style={{
+                  padding: '3px 10px', borderRadius: 'var(--radius-sm)', cursor: 'pointer',
+                  fontSize: 11, fontFamily: "'Rajdhani',sans-serif",
+                  background: displayMode === item.value ? skin.body + '22' : 'var(--muted)',
+                  border: '1px solid ' + (displayMode === item.value ? skin.body : 'var(--border)'),
+                  color: displayMode === item.value ? skin.body : 'var(--muted-fg)',
+                  fontWeight: displayMode === item.value ? 700 : 400,
+                }}
+              >
+                {item.label}
+              </button>
+            ))}
           </div>
 
           {/* EXP */}
