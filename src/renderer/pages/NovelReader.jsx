@@ -9,6 +9,33 @@ import {
   READER_PARCHMENT_THEME,
   clampReaderNumber,
 } from '../lib/novelUtils'
+import {
+  HIGHLIGHT_COLORS,
+  getColorById,
+  createAnnotationId,
+  loadAnnotations,
+  saveAnnotations,
+  annotationsForParagraph,
+  buildSegments,
+  buildAnnotationsExport,
+} from '../lib/readerHighlights'
+import { searchBook, findPageForParagraph } from '../lib/readerSearch'
+import {
+  loadReadingStats,
+  saveReadingStats,
+  recordActivity,
+  computeStreak,
+  computeTodaySeconds,
+  clearReadingStats,
+  formatDuration,
+  formatChars,
+} from '../lib/readingStats'
+import {
+  isSpeechSupported,
+  getVoicesAsync,
+  pickPreferredVoice,
+  SpeechReader,
+} from '../lib/speechReader'
 
 // 阅读模式与翻页动效是两个独立维度：
 // pageMode 决定内容组织方式，pageEffect 决定单页/双页时的过场动画
@@ -197,6 +224,37 @@ export default function NovelReader() {
   const [isBossMode, setIsBossMode] = useState(false)
   const [isLoading, setIsLoading] = useState(true)
 
+  // ===== 阅读工具：全文搜索 / 划线批注 / 朗读 / 统计 =====
+  const [readerPanel, setReaderPanel] = useState(null) // search | notes | speech | stats
+  const [annotations, setAnnotations] = useState([])
+  const [selectionToolbar, setSelectionToolbar] = useState(null)
+  const [selectionColor, setSelectionColor] = useState('yellow')
+  const [annotationDraft, setAnnotationDraft] = useState('')
+  const [searchInputValue, setSearchInputValue] = useState('')
+  const [searchTerm, setSearchTerm] = useState('')
+  const [searchResults, setSearchResults] = useState([])
+  const [searchVisibleCount, setSearchVisibleCount] = useState(30)
+  const [searchProgress, setSearchProgress] = useState({ scanned: 0, total: 0 })
+  const [searching, setSearching] = useState(false)
+  const [searchTruncated, setSearchTruncated] = useState(false)
+  const [searchActiveIndex, setSearchActiveIndex] = useState(-1)
+  const [locateTarget, setLocateTarget] = useState(null)
+  const [speechState, setSpeechState] = useState('idle')
+  const [speechError, setSpeechError] = useState('')
+  const [speechParagraph, setSpeechParagraph] = useState(-1)
+  const searchTokenRef = useRef(0)
+  const searchInputRef = useRef(null)
+  const locateAppliedRef = useRef('')
+  const speechReaderRef = useRef(null)
+  const pendingSpeechRef = useRef(null)
+  const speechWatchdogRef = useRef(null)
+  const statsRef = useRef({
+    stats: loadReadingStats(),
+    lastActiveAt: Date.now(),
+    lastSaveAt: 0,
+  })
+  const [stats, setStats] = useState(() => loadReadingStats())
+
   // 本地设置镜像
   const [localFontSize, setLocalFontSize] = useState(readerSettings.fontSize)
   const [localLineHeight, setLocalLineHeight] = useState(readerSettings.lineHeight)
@@ -244,6 +302,25 @@ export default function NovelReader() {
     if (autoNoticeTimerRef.current) clearTimeout(autoNoticeTimerRef.current)
     if (suppressClickTimerRef.current) clearTimeout(suppressClickTimerRef.current)
   }, [])
+
+  // 按书加载划线/批注；切书时清空只属于这本书的搜索与划词状态
+  useEffect(() => {
+    setAnnotations(loadAnnotations(novelId))
+    setSelectionToolbar(null)
+    setSearchTerm('')
+    setSearchResults([])
+    setSearchActiveIndex(-1)
+    setReaderPanel(null)
+  }, [novelId])
+
+  // 打开全文搜索时聚焦输入框（不干扰内容区快捷键）
+  useEffect(() => {
+    if (readerPanel !== 'search') return
+    const timer = setTimeout(() => {
+      if (searchInputRef.current) searchInputRef.current.focus()
+    }, 0)
+    return () => clearTimeout(timer)
+  }, [readerPanel])
 
   // ===== 书签 =====
   const bookmarks = useMemo(() => (book ? getBookmarksByBook(book.id) : []), [book, getBookmarksByBook, store.bookmarks])
@@ -320,6 +397,17 @@ export default function NovelReader() {
     const nextIdx = currentPage + 1
     return nextIdx < pages.length ? pages[nextIdx] : []
   }, [paginatedContent, currentPage])
+
+  // 每页的起始段落号：分页是按段落切分的，所以段落号 → 页码的映射是精确的
+  const pageParaStarts = useMemo(() => {
+    const starts = []
+    let accumulated = 0
+    for (const page of paginatedContent) {
+      starts.push(accumulated)
+      accumulated += (page && page.length) || 0
+    }
+    return starts
+  }, [paginatedContent])
 
   const totalProgress = useMemo(
     () => computeTotalProgress(currentChapterIndex, currentPage, currentPageCount, chapters.length),
@@ -621,6 +709,14 @@ export default function NovelReader() {
     if (localAutoPageEnabled) stopAutoPage('已手动翻页，自动翻页已停止')
   }, [localAutoPageEnabled, stopAutoPage])
 
+  // 阅读字数埋点：翻页/读完一章时累加，空字符不计数
+  const recordReadChars = useCallback((chars) => {
+    if (!chars || chars <= 0) return
+    const next = recordActivity(statsRef.current.stats, { chars, bookId: novelId })
+    statsRef.current.stats = next
+    setStats(next)
+  }, [novelId])
+
   // 保存进度时允许传入目标章节/页码，避免闭包里拿到上一页的旧值
   const saveProgress = useCallback((override = {}) => {
     if (!book) return
@@ -639,9 +735,9 @@ export default function NovelReader() {
   }, [])
 
   // 记录旧页快照，让离场内容在动画期间继续可见
-  const startPageFx = useCallback((direction, pages, layer) => {
+  const startPageFx = useCallback((direction, pages, layer, baseStarts = [0, 0]) => {
     if (pageMode === 'scroll' || localPageEffect === 'none') return
-    setPageFx({ direction, pages, layer, key: Date.now() })
+    setPageFx({ direction, pages, layer, baseStarts, key: Date.now() })
     if (fxTimerRef.current) clearTimeout(fxTimerRef.current)
     // 与 CSS 中 620ms 的翻书动画对齐，留 40ms 余量避免动画末尾被截断
     fxTimerRef.current = setTimeout(() => setPageFx(null), 660)
@@ -691,13 +787,13 @@ export default function NovelReader() {
     }
     if (currentPage > 0) {
       const target = currentPage - 1
-      startPageFx('prev', [currentPageContentForDisplay, pageMode === 'double' ? nextPageContent : null], pageMode)
+      startPageFx('prev', [currentPageContentForDisplay, pageMode === 'double' ? nextPageContent : null], pageMode, [pageParaStarts[currentPage] || 0, pageParaStarts[currentPage + 1] || 0])
       setCurrentPage(target)
       saveProgress({ page: target })
       return true
     }
     return prevChapter({ auto: opts.auto })
-  }, [pageMode, currentPage, interruptAuto, prevChapter, startPageFx, currentPageContentForDisplay, nextPageContent, saveProgress])
+  }, [pageMode, currentPage, interruptAuto, prevChapter, startPageFx, currentPageContentForDisplay, nextPageContent, saveProgress, pageParaStarts])
 
   const nextPage = useCallback((opts = {}) => {
     if (!opts.auto) interruptAuto()
@@ -707,7 +803,10 @@ export default function NovelReader() {
       if (!el) return false
       const atBottom = el.scrollTop + el.clientHeight >= el.scrollHeight - 4
       if (atBottom) {
-        return nextChapter({ auto: opts.auto })
+        const moved = nextChapter({ auto: opts.auto })
+        // 滚动读完一章后计入字数，避免仅靠时间估算
+        if (moved) recordReadChars(currentContent.reduce((sum, para) => sum + para.length, 0))
+        return moved
       }
       if (opts.auto) {
         autoScrollingRef.current = true
@@ -718,13 +817,18 @@ export default function NovelReader() {
     }
     if (currentPage < currentPageCount - 1) {
       const target = currentPage + 1
-      startPageFx('next', [currentPageContentForDisplay, pageMode === 'double' ? nextPageContent : null], pageMode)
+      startPageFx('next', [currentPageContentForDisplay, pageMode === 'double' ? nextPageContent : null], pageMode, [pageParaStarts[currentPage] || 0, pageParaStarts[currentPage + 1] || 0])
+      // 前进时把离开的页面字数计入统计（双页模式含右侧页）
+      const visibleChars =
+        currentPageContentForDisplay.reduce((sum, para) => sum + para.length, 0) +
+        (pageMode === 'double' ? nextPageContent.reduce((sum, para) => sum + para.length, 0) : 0)
+      recordReadChars(visibleChars)
       setCurrentPage(target)
       saveProgress({ page: target })
       return true
     }
     return nextChapter({ auto: opts.auto })
-  }, [pageMode, currentPage, currentPageCount, interruptAuto, nextChapter, startPageFx, currentPageContentForDisplay, nextPageContent, saveProgress])
+  }, [pageMode, currentPage, currentPageCount, interruptAuto, nextChapter, startPageFx, currentPageContentForDisplay, nextPageContent, saveProgress, pageParaStarts, recordReadChars, currentContent])
 
   const jumpToChapter = useCallback((index) => {
     interruptAuto()
@@ -754,6 +858,472 @@ export default function NovelReader() {
   const handleRemoveBookmark = useCallback((bookmarkId) => {
     storeRemoveBookmark(bookmarkId)
   }, [storeRemoveBookmark])
+
+  // ===== 划线 / 批注 =====
+  const persistAnnotations = useCallback((next) => {
+    setAnnotations(next)
+    saveAnnotations(novelId, next)
+  }, [novelId])
+
+  const handleReaderMouseUp = useCallback(() => {
+    const selection = window.getSelection()
+    if (!selection || selection.isCollapsed) {
+      setSelectionToolbar(null)
+      return
+    }
+    const text = selection.toString()
+    if (!text.trim()) {
+      setSelectionToolbar(null)
+      return
+    }
+    try {
+      const range = selection.getRangeAt(0)
+      const startNode = range.startContainer
+      const element = startNode.nodeType === 1 ? startNode : startNode.parentElement
+      const paragraph = element && element.closest ? element.closest('p[data-para-index]') : null
+      if (!paragraph) {
+        setSelectionToolbar(null)
+        return
+      }
+      const paraIndex = Number(paragraph.getAttribute('data-para-index'))
+      const chapterIndex = Number(paragraph.getAttribute('data-chapter-index'))
+      if (!Number.isInteger(paraIndex) || !Number.isInteger(chapterIndex)) return
+      // 只支持同一段落内划词，跨段选择按第一段处理，避免区间错位
+      const preRange = range.cloneRange()
+      preRange.selectNodeContents(paragraph)
+      preRange.setEnd(range.startContainer, range.startOffset)
+      const start = preRange.toString().length
+      const end = Math.min(paragraph.textContent.length, start + text.length)
+      if (end <= start) {
+        setSelectionToolbar(null)
+        return
+      }
+      const rect = range.getBoundingClientRect()
+      setSelectionToolbar({
+        x: rect.left + rect.width / 2,
+        y: rect.top,
+        chapterIndex,
+        paraIndex,
+        start,
+        end,
+        text: text.slice(0, 200),
+      })
+      setAnnotationDraft('')
+    } catch {
+      setSelectionToolbar(null)
+    }
+  }, [])
+
+  const handleAddHighlight = useCallback((colorId) => {
+    if (!selectionToolbar) return
+    const item = {
+      id: createAnnotationId(),
+      chapterIndex: selectionToolbar.chapterIndex,
+      paraIndex: selectionToolbar.paraIndex,
+      start: selectionToolbar.start,
+      end: selectionToolbar.end,
+      color: getColorById(colorId).id,
+      note: annotationDraft.trim(),
+      text: selectionToolbar.text,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    }
+    persistAnnotations([...annotations, item])
+    setSelectionToolbar(null)
+    setAnnotationDraft('')
+    try { window.getSelection().removeAllRanges() } catch {}
+  }, [selectionToolbar, annotationDraft, annotations, persistAnnotations])
+
+  const handleDeleteAnnotation = useCallback((annotationId) => {
+    persistAnnotations(annotations.filter(item => item.id !== annotationId))
+  }, [annotations, persistAnnotations])
+
+  // 跳回标注位置：切章后由 locateTarget 的副作用换算页码/滚动定位
+  const jumpToAnnotation = useCallback((annotation) => {
+    locateAppliedRef.current = ''
+    setLocateTarget({
+      chapterIndex: annotation.chapterIndex,
+      paraIndex: annotation.paraIndex,
+      token: Date.now(),
+    })
+    setReaderPanel(null)
+    if (currentChapterIndex !== annotation.chapterIndex) {
+      interruptAuto()
+      setCurrentChapterIndex(annotation.chapterIndex)
+      setCurrentPage(0)
+      clearPageFx()
+      saveProgress({ chapterIndex: annotation.chapterIndex, page: 0 })
+    }
+  }, [currentChapterIndex, interruptAuto, clearPageFx, saveProgress])
+
+  // 阅读工具面板开关：同一时间只保留一个，避免遮挡阅读区
+  const toggleReaderPanel = useCallback((name) => {
+    setReaderPanel(prev => (prev === name ? null : name))
+    setShowSettings(false)
+    setShowBookmarks(false)
+    setShowToc(false)
+    setSelectionToolbar(null)
+  }, [])
+
+  const handlePreventSleepToggle = useCallback((checked) => {
+    updateReaderSettings({ preventSleep: !!checked })
+  }, [updateReaderSettings])
+
+  const handleClearStats = useCallback(() => {
+    if (!window.confirm('确定清空本机全部阅读统计？此操作不可恢复。')) return
+    const cleared = clearReadingStats()
+    statsRef.current.stats = cleared
+    setStats(cleared)
+  }, [])
+
+  // ===== 全文搜索 =====
+  const getChapterContentForSearch = useCallback(async (chapterIndex) => {
+    const cached = chapters[chapterIndex]
+    if (cached && typeof cached.content === 'string' && cached.content) return cached.content
+    if (book && store.readChapterOnDemand) {
+      try {
+        const loaded = await store.readChapterOnDemand(book, chapterIndex)
+        if (loaded && typeof loaded.content === 'string' && loaded.content) return loaded.content
+      } catch {}
+    }
+    return (cached && cached.content) || ''
+  }, [chapters, book, store])
+
+  const jumpToSearchResult = useCallback((result) => {
+    if (!result) return
+    locateAppliedRef.current = ''
+    setLocateTarget({ ...result, token: Date.now() })
+    if (currentChapterIndex !== result.chapterIndex) {
+      interruptAuto()
+      setCurrentChapterIndex(result.chapterIndex)
+      setCurrentPage(0)
+      clearPageFx()
+      saveProgress({ chapterIndex: result.chapterIndex, page: 0 })
+    }
+  }, [currentChapterIndex, interruptAuto, clearPageFx, saveProgress])
+
+  const runSearch = useCallback(async () => {
+    const term = searchInputValue.trim()
+    if (!term) {
+      setSearchResults([])
+      setSearchTerm('')
+      setSearchActiveIndex(-1)
+      return
+    }
+    const token = searchTokenRef.current + 1
+    searchTokenRef.current = token
+    setSearching(true)
+    setSearchTerm(term)
+    setSearchActiveIndex(-1)
+    setSearchVisibleCount(30)
+    setSearchResults([])
+    setSearchProgress({ scanned: 0, total: chapters.length })
+    try {
+      const data = await searchBook({
+        term,
+        chapterCount: chapters.length,
+        getChapterContent: getChapterContentForSearch,
+        onProgress: (scanned, total) => {
+          if (searchTokenRef.current === token) setSearchProgress({ scanned, total })
+        },
+        shouldStop: () => searchTokenRef.current !== token,
+      })
+      if (searchTokenRef.current !== token) return
+      setSearchResults(data.results)
+      setSearchTruncated(data.truncated)
+      if (data.results.length > 0) {
+        setSearchActiveIndex(0)
+        jumpToSearchResult(data.results[0])
+      }
+    } catch {
+      if (searchTokenRef.current === token) setSearchResults([])
+    } finally {
+      if (searchTokenRef.current === token) setSearching(false)
+    }
+  }, [searchInputValue, chapters.length, getChapterContentForSearch, jumpToSearchResult])
+
+  const stepSearchResult = useCallback((delta) => {
+    if (searchResults.length === 0) return
+    const base = searchActiveIndex < 0 ? 0 : searchActiveIndex
+    const next = (base + delta + searchResults.length) % searchResults.length
+    setSearchActiveIndex(next)
+    if (next > searchVisibleCount - 1) setSearchVisibleCount(next + 10)
+    jumpToSearchResult(searchResults[next])
+  }, [searchResults, searchActiveIndex, searchVisibleCount, jumpToSearchResult])
+
+  const clearSearch = useCallback(() => {
+    // 递增 token 让正在进行的搜索立即失效
+    searchTokenRef.current += 1
+    setSearchInputValue('')
+    setSearchTerm('')
+    setSearchResults([])
+    setSearchVisibleCount(30)
+    setSearchProgress({ scanned: 0, total: chapters.length })
+    setSearchActiveIndex(-1)
+    setSearchTruncated(false)
+    setSearching(false)
+  }, [chapters.length])
+
+  // 定位副作用：等目标章节内容就绪后，换算页码或滚动到段落
+  useEffect(() => {
+    if (!locateTarget) return
+    if (currentChapterIndex !== locateTarget.chapterIndex) return
+    if (!currentContent || currentContent.length === 0) return
+    const key = String(locateTarget.token)
+    if (locateAppliedRef.current === key) return
+    locateAppliedRef.current = key
+    if (pageMode === 'scroll') {
+      const container = scrollContentRef.current
+      const element = container && container.querySelector(`[data-para-index="${locateTarget.paraIndex}"]`)
+      if (element && element.scrollIntoView) element.scrollIntoView({ block: 'center' })
+    } else {
+      const counts = paginatedContent.map(page => (page && page.length) || 0)
+      const targetPage = findPageForParagraph(counts, locateTarget.paraIndex)
+      setCurrentPage(Math.max(0, Math.min(targetPage, currentPageCount - 1)))
+    }
+  }, [locateTarget, currentChapterIndex, currentContent, paginatedContent, currentPageCount, pageMode])
+
+  // ===== 朗读（系统 TTS） =====
+  const nextChapterRef = useRef(nextChapter)
+  useEffect(() => { nextChapterRef.current = nextChapter }, [nextChapter])
+  const chaptersLengthRef = useRef(chapters.length)
+  useEffect(() => { chaptersLengthRef.current = chapters.length }, [chapters.length])
+  // 朗读回调在播放期间触发，用 ref 拿最新的章节号，避免闭包停留在开始朗读时的章节
+  const currentChapterIndexRef = useRef(currentChapterIndex)
+  useEffect(() => { currentChapterIndexRef.current = currentChapterIndex }, [currentChapterIndex])
+
+  const clearSpeechWatchdog = useCallback(() => {
+    if (speechWatchdogRef.current) {
+      clearTimeout(speechWatchdogRef.current)
+      speechWatchdogRef.current = null
+    }
+  }, [])
+
+  const stopSpeech = useCallback(() => {
+    pendingSpeechRef.current = false
+    clearSpeechWatchdog()
+    if (speechReaderRef.current) speechReaderRef.current.stop()
+    setSpeechParagraph(-1)
+  }, [clearSpeechWatchdog])
+
+  const startSpeech = useCallback(async () => {
+    if (!isSpeechSupported()) {
+      setSpeechError('当前环境不支持系统语音朗读（Web Speech API 不可用）。')
+      return
+    }
+    clearSpeechWatchdog()
+    const voices = await getVoicesAsync()
+    setSpeechError('')
+    if (speechReaderRef.current) speechReaderRef.current.stop()
+    const reader = new SpeechReader({
+      onStateChange: setSpeechState,
+      onParagraphStart: (paraIndex) => {
+        clearSpeechWatchdog()
+        setSpeechParagraph(paraIndex)
+      },
+      onBoundary: ({ paraIndex }) => setSpeechParagraph(paraIndex),
+      onError: (reason) => {
+        clearSpeechWatchdog()
+        const message = reason === 'not-allowed'
+          ? '播放被系统阻止，请再点一次朗读按钮。'
+          : `朗读失败：${reason || '未知原因'}`
+        setSpeechError(message)
+        setSpeechParagraph(-1)
+      },
+      onFinished: () => {
+        setSpeechParagraph(-1)
+        const lastIndex = chaptersLengthRef.current - 1
+        if (currentChapterIndexRef.current >= lastIndex) {
+          setSpeechState('idle')
+          setSpeechError('已朗读到全书末尾。')
+          return
+        }
+        // 章节朗读完毕自动续读下一章，队列入队由 currentContent 变化后的副作用触发
+        pendingSpeechRef.current = true
+        nextChapterRef.current()
+      },
+    })
+    reader.voice = pickPreferredVoice(voices)
+    speechReaderRef.current = reader
+    const startPara = pageMode === 'scroll' ? 0 : (pageParaStarts[currentPage] || 0)
+    const queued = reader.load(currentContent, startPara, readerSettings.speechRate)
+    if (queued === 0) {
+      setSpeechError('当前章节没有可朗读的文字。')
+      return
+    }
+    reader.play()
+    // 看门狗：部分系统在 speak() 后既不播报也不触发 onstart，避免一直显示“朗读中”
+    speechWatchdogRef.current = setTimeout(() => {
+      if (speechReaderRef.current === reader && !reader.hasStarted()) {
+        reader.stop()
+        setSpeechParagraph(-1)
+        setSpeechError(
+          voices.length === 0
+            ? '系统里没有检测到可用语音，请先在 Windows「设置 → 时间和语言 → 语音」安装语音包后再试。'
+            : '系统语音引擎没有响应，请检查系统语音设置或更换默认语音后再试。'
+        )
+      }
+    }, 4500)
+  }, [currentContent, currentChapterIndex, pageMode, pageParaStarts, currentPage, readerSettings.speechRate, clearSpeechWatchdog])
+
+  const handleSpeechToggle = useCallback(() => {
+    const reader = speechReaderRef.current
+    if (speechState === 'speaking' && reader) {
+      reader.pause()
+      return
+    }
+    if (speechState === 'paused' && reader) {
+      reader.resume()
+      return
+    }
+    startSpeech()
+  }, [speechState, startSpeech])
+
+  // 自动续读：章节切换且有待读标记时，读新章节
+  useEffect(() => {
+    if (!pendingSpeechRef.current) return
+    pendingSpeechRef.current = false
+    if (!currentContent || currentContent.length === 0 || !speechReaderRef.current) return
+    const queued = speechReaderRef.current.load(currentContent, 0, readerSettings.speechRate)
+    if (queued > 0) speechReaderRef.current.play()
+  }, [currentContent, readerSettings.speechRate])
+
+  // 朗读位置跟随：分页模式自动翻到朗读段落所在页，滚动模式滚动到该段
+  useEffect(() => {
+    if (speechParagraph < 0) return
+    if (pageMode === 'scroll') {
+      const container = scrollContentRef.current
+      const element = container && container.querySelector(`[data-para-index="${speechParagraph}"]`)
+      if (element && element.scrollIntoView) element.scrollIntoView({ block: 'center', behavior: 'smooth' })
+    } else {
+      const counts = paginatedContent.map(page => (page && page.length) || 0)
+      const targetPage = findPageForParagraph(counts, speechParagraph)
+      if (targetPage !== currentPage) setCurrentPage(Math.max(0, Math.min(targetPage, currentPageCount - 1)))
+    }
+  }, [speechParagraph, pageMode, paginatedContent, currentPage, currentPageCount])
+
+  // 语速调整：持久化并在播放中从当前朗读段落重新排队，立即生效
+  const handleSpeechRateChange = useCallback((value) => {
+    const rate = clampReaderNumber(value, 0.5, 2, 1)
+    updateReaderSettings({ speechRate: rate })
+    if ((speechState === 'speaking' || speechState === 'paused') && speechReaderRef.current) {
+      const startPara = speechParagraph >= 0 ? speechParagraph : 0
+      const queued = speechReaderRef.current.load(currentContent, startPara, rate)
+      if (queued > 0) speechReaderRef.current.play()
+    }
+  }, [speechState, speechParagraph, currentContent, updateReaderSettings])
+
+  // 离开阅读页或书切换时停止朗读
+  useEffect(() => () => {
+    clearSpeechWatchdog()
+    if (speechReaderRef.current) speechReaderRef.current.stop()
+  }, [novelId, clearSpeechWatchdog])
+
+  // ===== 阅读统计 =====
+  useEffect(() => {
+    const markActive = () => { statsRef.current.lastActiveAt = Date.now() }
+    const events = ['pointerdown', 'keydown', 'wheel', 'touchstart']
+    events.forEach(name => window.addEventListener(name, markActive, { passive: true }))
+    const flush = () => {
+      saveReadingStats(statsRef.current.stats)
+      statsRef.current.lastSaveAt = Date.now()
+    }
+    const timer = setInterval(() => {
+      // 页面不可见或超过 2 分钟无操作，不计入阅读时长
+      if (document.hidden) return
+      if (Date.now() - statsRef.current.lastActiveAt > 120000) return
+      const next = recordActivity(statsRef.current.stats, { seconds: 10, bookId: novelId })
+      statsRef.current.stats = next
+      setStats(next)
+      if (Date.now() - statsRef.current.lastSaveAt > 30000) flush()
+    }, 10000)
+    const onVisibility = () => {
+      if (document.hidden) flush()
+      else statsRef.current.lastActiveAt = Date.now()
+    }
+    document.addEventListener('visibilitychange', onVisibility)
+    return () => {
+      clearInterval(timer)
+      events.forEach(name => window.removeEventListener(name, markActive))
+      document.removeEventListener('visibilitychange', onVisibility)
+      flush()
+    }
+  }, [novelId])
+
+  // ===== 阅读时防息屏 =====
+  useEffect(() => {
+    const api = window.electronAPI && window.electronAPI.powerSave
+    if (!api) return
+    let active = false
+    const apply = () => {
+      const shouldBlock = readerSettings.preventSleep !== false && !document.hidden
+      if (shouldBlock && !active) {
+        active = true
+        Promise.resolve(api.start()).catch(() => {})
+      } else if (!shouldBlock && active) {
+        active = false
+        Promise.resolve(api.stop()).catch(() => {})
+      }
+    }
+    apply()
+    document.addEventListener('visibilitychange', apply)
+    return () => {
+      document.removeEventListener('visibilitychange', apply)
+      if (active) Promise.resolve(api.stop()).catch(() => {})
+    }
+  }, [readerSettings.preventSleep])
+
+  // ===== 导出划线/批注 =====
+  const [annotationsMsg, setAnnotationsMsg] = useState('')
+  const handleExportAnnotations = useCallback(async (format) => {
+    if (!book) return
+    setAnnotationsMsg('正在整理笔记...')
+    const contentMap = {}
+    const uniqueChapters = Array.from(new Set(annotations.map(item => item.chapterIndex)))
+    for (const index of uniqueChapters) {
+      const cached = chapters[index]
+      if (cached && typeof cached.content === 'string' && cached.content) {
+        contentMap[index] = cached.content
+      } else if (store.readChapterOnDemand) {
+        try {
+          const loaded = await store.readChapterOnDemand(book, index)
+          contentMap[index] = (loaded && loaded.content) || ''
+        } catch {
+          contentMap[index] = ''
+        }
+      } else {
+        contentMap[index] = ''
+      }
+    }
+    const content = buildAnnotationsExport({
+      bookTitle: book.title,
+      annotations,
+      getChapterTitle: index => (chapters[index] && chapters[index].title) || `第 ${index + 1} 章`,
+      getChapterContent: index => contentMap[index] || '',
+      format,
+    })
+    const defaultName = `${book.title || '阅读笔记'}-${format === 'markdown' ? '笔记.md' : '笔记.txt'}`
+    if (window.electronAPI?.novel?.exportText) {
+      const result = await window.electronAPI.novel.exportText({ content, defaultName })
+      if (result?.canceled) {
+        setAnnotationsMsg('已取消导出。')
+      } else if (result?.success) {
+        setAnnotationsMsg(`已导出到 ${result.path}`)
+      } else {
+        setAnnotationsMsg(`导出失败：${result?.error || '未知错误'}`)
+      }
+    } else {
+      const blob = new Blob([content], { type: 'text/plain;charset=utf-8' })
+      const url = URL.createObjectURL(blob)
+      const link = document.createElement('a')
+      link.href = url
+      link.download = defaultName
+      link.click()
+      URL.revokeObjectURL(url)
+      setAnnotationsMsg('已导出（浏览器下载）。')
+    }
+  }, [book, annotations, chapters, store])
+
 
   const toggleFullscreen = useCallback(() => {
     if (!document.fullscreenElement) {
@@ -1020,8 +1590,11 @@ export default function NovelReader() {
     if (pageMode === 'scroll') return
     // 触摸滑动手势结束后会补发 click，避免连续翻两页
     if (suppressClickRef.current) return
+    // 划词选中或点击高亮/批注时，不触发翻页，避免和划线操作抢事件
+    const selection = window.getSelection()
+    if (selection && !selection.isCollapsed && selection.toString().trim()) return
     const target = e.target
-    if (target.closest('[data-panel]') || target.closest('button') || target.closest('input') || target.closest('select')) return
+    if (target.closest('[data-panel]') || target.closest('button') || target.closest('input') || target.closest('select') || target.closest('mark')) return
 
     const clientX = e.clientX
     const windowWidth = window.innerWidth
@@ -1194,6 +1767,22 @@ export default function NovelReader() {
   // ===== 键盘快捷键 =====
   useEffect(() => {
     const handler = (e) => {
+      // Ctrl/Cmd+F：打开整本书搜索（即使焦点在输入框也允许）
+      if ((e.ctrlKey || e.metaKey) && (e.key === 'f' || e.key === 'F')) {
+        e.preventDefault()
+        setReaderPanel('search')
+        setShowSettings(false)
+        setShowBookmarks(false)
+        setShowToc(false)
+        return
+      }
+      // Escape 优先关闭阅读工具面板与划词工具条
+      if (e.key === 'Escape' && (readerPanel || selectionToolbar)) {
+        e.preventDefault()
+        setReaderPanel(null)
+        setSelectionToolbar(null)
+        return
+      }
       // 如果有面板打开或焦点在输入框/按钮，不处理
       if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT' || e.target.tagName === 'TEXTAREA' || e.target.tagName === 'BUTTON') return
 
@@ -1207,12 +1796,13 @@ export default function NovelReader() {
       }
 
       // 如果面板打开，只处理 Escape 关闭面板
-      if (showSettings || showBookmarks || showToc) {
+      if (showSettings || showBookmarks || showToc || readerPanel) {
         if (e.key === 'Escape') {
           e.preventDefault()
           setShowSettings(false)
           setShowBookmarks(false)
           setShowToc(false)
+          setReaderPanel(null)
         }
         return
       }
@@ -1293,7 +1883,7 @@ export default function NovelReader() {
 
     window.addEventListener('keydown', handler)
     return () => window.removeEventListener('keydown', handler)
-  }, [pageMode, showSettings, showBookmarks, showToc, isBossMode, localCodeMode, prevPage, nextPage, handleAddBookmark, toggleFullscreen, toggleCodeMode, toggleBossMode])
+  }, [pageMode, showSettings, showBookmarks, showToc, isBossMode, localCodeMode, readerPanel, selectionToolbar, prevPage, nextPage, handleAddBookmark, toggleFullscreen, toggleCodeMode, toggleBossMode])
 
   // ===== 返回书架 =====
   const goBack = useCallback(() => {
@@ -1351,20 +1941,73 @@ export default function NovelReader() {
   }
 
   // ===== 渲染普通内容块 =====
-  const renderNormalContent = (paragraphs) => {
-    return paragraphs.map((para, idx) => (
-      <p key={idx} style={{
-        margin: `0 0 ${localParagraphSpacing}px 0`,
-        textIndent: '2em',
-        textAlign: 'justify',
-        lineHeight: localLineHeight,
-        fontSize: localFontSize,
-        fontFamily: localFontFamily === 'default' ? 'inherit' : localFontFamily,
-        color: appearance.textColor,
-      }}>
-        {para}
-      </p>
-    ))
+  // baseParaIndex 让分页模式也能拿到章节内的真实段落号，
+  // 划词标注与搜索结果据此精确定位；高亮只在段落内部切段，不改变分页结果。
+  const renderNormalContent = (paragraphs, baseParaIndex = 0, chapterIndex = currentChapterIndex) => {
+    return paragraphs.map((para, idx) => {
+      const paraIndex = baseParaIndex + idx
+      const paraAnnotations = annotationsForParagraph(annotations, chapterIndex, paraIndex, para.length)
+      const extraMarks = []
+      if (searchTerm) {
+        const lowerPara = para.toLowerCase()
+        const lowerTerm = searchTerm.toLowerCase()
+        let from = 0
+        while (lowerTerm && from <= lowerPara.length) {
+          const offset = lowerPara.indexOf(lowerTerm, from)
+          if (offset === -1) break
+          extraMarks.push({ start: offset, end: offset + searchTerm.length, kind: 'search' })
+          from = offset + Math.max(1, searchTerm.length)
+        }
+      }
+      if (speechParagraph === paraIndex) {
+        extraMarks.push({ start: 0, end: para.length, kind: 'speech' })
+      }
+      const segments = buildSegments(para, paraAnnotations, extraMarks)
+      return (
+        <p
+          key={`${chapterIndex}-${paraIndex}`}
+          data-para-index={paraIndex}
+          data-chapter-index={chapterIndex}
+          style={{
+            margin: `0 0 ${localParagraphSpacing}px 0`,
+            textIndent: '2em',
+            textAlign: 'justify',
+            lineHeight: localLineHeight,
+            fontSize: localFontSize,
+            fontFamily: localFontFamily === 'default' ? 'inherit' : localFontFamily,
+            color: appearance.textColor,
+          }}
+        >
+          {segments.map((segment, segIdx) => {
+            if (!segment.marks || segment.marks.length === 0) return segment.text
+            const annotationMark = segment.marks.find(mark => mark.kind === 'annotation')
+            const searchMark = segment.marks.find(mark => mark.kind === 'search')
+            const speechMark = segment.marks.find(mark => mark.kind === 'speech')
+            const color = annotationMark ? getColorById(annotationMark.color) : null
+            const style = {
+              background: color ? color.bg : searchMark ? 'rgba(0, 240, 255, 0.32)' : 'rgba(0, 240, 255, 0.12)',
+              borderBottom: color
+                ? `2px solid ${color.border}`
+                : speechMark
+                  ? '2px dashed var(--primary)'
+                  : '2px solid rgba(0, 240, 255, 0.75)',
+              borderRadius: 2,
+              padding: '0 1px',
+            }
+            return (
+              <mark
+                key={segIdx}
+                data-annotation-id={annotationMark ? annotationMark.id : undefined}
+                title={annotationMark && annotationMark.note ? annotationMark.note : undefined}
+                style={{ ...style, color: 'inherit', cursor: annotationMark ? 'pointer' : 'text' }}
+              >
+                {segment.text}
+              </mark>
+            )
+          })}
+        </p>
+      )
+    })
   }
 
   // 翻页动效 class：book 按单页/双页方向区分，滑动类按方向位移
@@ -1555,6 +2198,28 @@ export default function NovelReader() {
           >
             {copyStatus === 'success' ? '已复制' : copyStatus === 'error' ? '复制失败' : '一键复制'}
           </button>
+          {/* 阅读工具入口：搜索 / 笔记 / 朗读 / 统计 */}
+          {[
+            { key: 'search', label: '搜索', title: 'Ctrl+F 整本书搜索' },
+            { key: 'notes', label: annotations.length > 0 ? `笔记 ${annotations.length}` : '笔记', title: '划线、批注与导出' },
+            { key: 'speech', label: speechState === 'speaking' ? '朗读中' : speechState === 'paused' ? '朗读暂停' : '朗读', title: '系统语音朗读当前章节' },
+            { key: 'stats', label: '统计', title: '阅读时长与字数统计' },
+          ].map(item => (
+            <button
+              key={item.key}
+              onClick={() => toggleReaderPanel(item.key)}
+              title={item.title}
+              style={{
+                background: readerPanel === item.key ? '#007acc' : uiVars.btnBg,
+                border: 'none', color: readerPanel === item.key ? '#ffffff' : uiVars.btnText,
+                borderRadius: 0, padding: '4px 10px', fontSize: 12, cursor: 'pointer',
+              }}
+              onMouseEnter={e => { if (readerPanel !== item.key) e.target.style.background = '#5a5d61' }}
+              onMouseLeave={e => { if (readerPanel !== item.key) e.target.style.background = uiVars.btnBg }}
+            >
+              {item.label}
+            </button>
+          ))}
         </div>
 
         {/* 中间 */}
@@ -1720,6 +2385,7 @@ export default function NovelReader() {
             color: appearance.textColor,
           }}
           onClick={handleReadingClick}
+          onMouseUp={handleReaderMouseUp}
           onDoubleClick={handleDoubleClick}
           onTouchStart={handleReadingTouchStart}
           onTouchEnd={handleReadingTouchEnd}
@@ -1792,7 +2458,7 @@ export default function NovelReader() {
               <div style={{ maxWidth: 800, margin: '0 auto' }}>
                 {codeMode
                   ? renderCodeContent(currentContent)
-                  : renderNormalContent(currentContent)
+                  : renderNormalContent(currentContent, 0, currentChapterIndex)
                 }
               </div>
             </div>
@@ -1811,7 +2477,7 @@ export default function NovelReader() {
                 }}>
                   {codeMode
                     ? renderCodeContent(currentPageContentForDisplay)
-                    : renderNormalContent(currentPageContentForDisplay)
+                    : renderNormalContent(currentPageContentForDisplay, pageParaStarts[currentPage] || 0, currentChapterIndex)
                   }
                 </div>
               </div>
@@ -1829,7 +2495,7 @@ export default function NovelReader() {
                   <div style={{ maxWidth: 800, margin: '0 auto', width: '100%', height: '100%' }}>
                     {codeMode
                       ? renderCodeContent(pageFx.pages[0] || [])
-                      : renderNormalContent(pageFx.pages[0] || [])
+                      : renderNormalContent(pageFx.pages[0] || [], pageFx.baseStarts?.[0] || 0, currentChapterIndex)
                     }
                   </div>
                 </div>
@@ -1856,7 +2522,7 @@ export default function NovelReader() {
                   <div style={{ position: 'relative', zIndex: 1 }}>
                     {codeMode
                       ? renderCodeContent(currentPageContentForDisplay)
-                      : renderNormalContent(currentPageContentForDisplay)
+                      : renderNormalContent(currentPageContentForDisplay, pageParaStarts[currentPage] || 0, currentChapterIndex)
                     }
                   </div>
                 </div>
@@ -1872,7 +2538,7 @@ export default function NovelReader() {
                   <div style={{ position: 'relative', zIndex: 1 }}>
                     {codeMode
                       ? renderCodeContent(nextPageContent, currentPageContentForDisplay.length)
-                      : renderNormalContent(nextPageContent)
+                      : renderNormalContent(nextPageContent, pageParaStarts[currentPage + 1] || 0, currentChapterIndex)
                     }
                   </div>
                 </div>
@@ -1902,7 +2568,7 @@ export default function NovelReader() {
                           >
                             {codeMode
                               ? renderCodeContent(pageFx.pages[0] || [])
-                              : renderNormalContent(pageFx.pages[0] || [])}
+                              : renderNormalContent(pageFx.pages[0] || [], pageFx.baseStarts?.[0] || 0, currentChapterIndex)}
                           </div>
                         )}
                       </div>
@@ -1918,7 +2584,7 @@ export default function NovelReader() {
                           >
                             {codeMode
                               ? renderCodeContent(pageFx.pages[1] || [])
-                              : renderNormalContent(pageFx.pages[1] || [])}
+                              : renderNormalContent(pageFx.pages[1] || [], pageFx.baseStarts?.[1] || 0, currentChapterIndex)}
                           </div>
                         )}
                       </div>
@@ -1939,7 +2605,7 @@ export default function NovelReader() {
                         }}>
                           {codeMode
                             ? renderCodeContent(pageFx.pages[idx] || [])
-                            : renderNormalContent(pageFx.pages[idx] || [])}
+                            : renderNormalContent(pageFx.pages[idx] || [], pageFx.baseStarts?.[idx] || 0, currentChapterIndex)}
                         </div>
                       ))}
                     </div>
@@ -2055,6 +2721,351 @@ export default function NovelReader() {
           下一章
         </button>
       </div>
+
+      {/* ===== 划词工具条（选中文字后出现） ===== */}
+      {selectionToolbar && (
+        <div
+          data-panel="selection-toolbar"
+          onMouseUp={e => e.stopPropagation()}
+          style={{
+            position: 'fixed',
+            left: Math.max(180, Math.min(window.innerWidth - 180, selectionToolbar.x)),
+            top: selectionToolbar.y > 180 ? selectionToolbar.y - 8 : selectionToolbar.y + 24,
+            transform: selectionToolbar.y > 180 ? 'translate(-50%, -100%)' : 'translate(-50%, 0)',
+            width: 320, padding: 10, zIndex: 120,
+            background: '#2d2d30', border: '1px solid #3c3c3c', borderRadius: 8,
+            boxShadow: '0 8px 24px rgba(0,0,0,0.45)',
+          }}
+        >
+          <div style={{ fontSize: 11, color: '#808080', marginBottom: 8, lineHeight: 1.5, maxHeight: 34, overflow: 'hidden' }}>
+            已选中：{selectionToolbar.text.length > 48 ? `${selectionToolbar.text.slice(0, 48)}…` : selectionToolbar.text}
+          </div>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginBottom: 8 }}>
+            <span style={{ fontSize: 11, color: '#a9b7c6' }}>划线颜色</span>
+            {HIGHLIGHT_COLORS.map(color => (
+              <button
+                key={color.id}
+                title={color.label}
+                onClick={() => setSelectionColor(color.id)}
+                style={{
+                  width: 22, height: 22, borderRadius: 4, cursor: 'pointer',
+                  background: color.bg,
+                  border: selectionColor === color.id ? '2px solid #007acc' : `1px solid ${color.border}`,
+                }}
+              />
+            ))}
+            <button
+              onClick={() => { setSelectionToolbar(null); setAnnotationDraft('') }}
+              style={{
+                marginLeft: 'auto', background: 'transparent', border: 'none',
+                color: '#808080', fontSize: 11, cursor: 'pointer', padding: '2px 4px',
+              }}
+            >取消</button>
+          </div>
+          <textarea
+            value={annotationDraft}
+            onChange={e => setAnnotationDraft(e.target.value)}
+            placeholder="批注（可选）"
+            rows={2}
+            style={{
+              width: '100%', boxSizing: 'border-box', resize: 'none', padding: '6px 8px',
+              background: '#1e1e1e', border: '1px solid #3c3c3c', borderRadius: 4,
+              color: '#a9b7c6', fontSize: 12, lineHeight: 1.5, outline: 'none',
+            }}
+          />
+          <button
+            onClick={() => handleAddHighlight(selectionColor)}
+            style={{
+              width: '100%', marginTop: 8, padding: '7px 0', borderRadius: 4, border: 'none',
+              background: '#007acc', color: '#ffffff', fontSize: 12, cursor: 'pointer',
+            }}
+          >保存划线{annotationDraft.trim() ? '与批注' : ''}</button>
+        </div>
+      )}
+
+      {/* ===== 阅读工具面板（搜索 / 笔记 / 朗读 / 统计） ===== */}
+      {readerPanel && (
+        <div data-panel="reader-tools" style={{
+          position: 'fixed', top: 60, right: 20, width: 340,
+          background: '#2d2d30', borderRadius: 8,
+          boxShadow: '0 4px 20px rgba(0,0,0,0.3)', zIndex: 100,
+          border: '1px solid #3c3c3c', maxHeight: 'calc(100vh - 120px)',
+          display: 'flex', flexDirection: 'column', overflow: 'hidden',
+        }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '12px 16px', borderBottom: '1px solid #3c3c3c', flexShrink: 0 }}>
+            <h3 style={{ margin: 0, fontSize: 14, color: '#a9b7c6' }}>
+              {{ search: '全文搜索', notes: '划线笔记', speech: '语音朗读', stats: '阅读统计' }[readerPanel]}
+            </h3>
+            <button onClick={() => setReaderPanel(null)} style={{ background: 'transparent', border: 'none', color: '#808080', cursor: 'pointer', padding: '2px 6px' }}>关闭</button>
+          </div>
+
+          {/* ----- 全文搜索 ----- */}
+          {readerPanel === 'search' && (
+            <>
+              <div style={{ display: 'flex', gap: 6, padding: 12, borderBottom: '1px solid #3c3c3c', flexShrink: 0 }}>
+                <input
+                  ref={searchInputRef}
+                  value={searchInputValue}
+                  onChange={e => setSearchInputValue(e.target.value)}
+                  onKeyDown={e => { if (e.key === 'Enter') runSearch() }}
+                  placeholder="在整本书中搜索关键词"
+                  style={{
+                    flex: 1, minWidth: 0, height: 30, padding: '0 8px',
+                    background: '#1e1e1e', border: '1px solid #3c3c3c', borderRadius: 4,
+                    color: '#a9b7c6', fontSize: 12, outline: 'none', boxSizing: 'border-box',
+                  }}
+                />
+                <button onClick={runSearch} disabled={searching || !searchInputValue.trim()} style={{
+                  padding: '0 12px', height: 30, borderRadius: 4, border: 'none',
+                  background: searching ? '#3c3c3c' : '#007acc', color: '#ffffff',
+                  fontSize: 12, cursor: searching ? 'not-allowed' : 'pointer',
+                }}>{searching ? '搜索中' : '搜索'}</button>
+                <button onClick={clearSearch} style={{
+                  padding: '0 10px', height: 30, borderRadius: 4,
+                  background: '#1e1e1e', border: '1px solid #3c3c3c', color: '#a9b7c6',
+                  fontSize: 12, cursor: 'pointer',
+                }}>清除</button>
+              </div>
+
+              <div style={{ padding: '8px 12px', borderBottom: '1px solid #3c3c3c', fontSize: 11, color: '#808080', lineHeight: 1.6, flexShrink: 0 }}>
+                {searching
+                  ? `正在扫描 ${searchProgress.scanned}/${searchProgress.total || chapters.length} 章…`
+                  : searchTerm
+                    ? `「${searchTerm}」共 ${searchResults.length} 处${searchTruncated ? '（已达上限，结果可能不完整）' : ''}`
+                    : '输入关键词后按回车或点搜索；结果按章节顺序列出。'}
+              </div>
+
+              {searchResults.length > 0 && (
+                <div style={{ display: 'flex', alignItems: 'center', gap: 6, padding: '8px 12px', borderBottom: '1px solid #3c3c3c', flexShrink: 0 }}>
+                  <button onClick={() => stepSearchResult(-1)} style={{
+                    padding: '4px 10px', borderRadius: 4, background: '#1e1e1e',
+                    border: '1px solid #3c3c3c', color: '#a9b7c6', fontSize: 12, cursor: 'pointer',
+                  }}>上一处</button>
+                  <button onClick={() => stepSearchResult(1)} style={{
+                    padding: '4px 10px', borderRadius: 4, background: '#1e1e1e',
+                    border: '1px solid #3c3c3c', color: '#a9b7c6', fontSize: 12, cursor: 'pointer',
+                  }}>下一处</button>
+                  <span style={{ marginLeft: 'auto', fontSize: 11, color: '#808080', fontFamily: 'monospace' }}>
+                    {searchActiveIndex + 1} / {searchResults.length}
+                  </span>
+                </div>
+              )}
+
+              <div style={{ flex: 1, minHeight: 80, maxHeight: 400, overflowY: 'auto' }}>
+                {searchResults.length === 0 && !searching && searchTerm && (
+                  <div style={{ padding: 28, textAlign: 'center', color: '#808080', fontSize: 12 }}>
+                    没有找到「{searchTerm}」
+                    <div style={{ marginTop: 6, fontSize: 11 }}>换个关键词试试，或检查是否只加载了部分章节。</div>
+                  </div>
+                )}
+                {searchResults.slice(0, searchVisibleCount).map((result, idx) => (
+                  <div
+                    key={`${result.chapterIndex}-${result.paraIndex}-${result.offset}`}
+                    onClick={() => { setSearchActiveIndex(idx); jumpToSearchResult(result) }}
+                    style={{
+                      padding: '9px 12px', borderBottom: '1px solid #3c3c3c', cursor: 'pointer',
+                      background: idx === searchActiveIndex ? 'rgba(0,122,204,0.18)' : 'transparent',
+                    }}
+                    onMouseEnter={e => { if (idx !== searchActiveIndex) e.currentTarget.style.background = '#3c3c3c' }}
+                    onMouseLeave={e => { if (idx !== searchActiveIndex) e.currentTarget.style.background = 'transparent' }}
+                  >
+                    <div style={{ fontSize: 11, color: '#007acc', marginBottom: 3 }}>
+                      {(chapters[result.chapterIndex] && chapters[result.chapterIndex].title) || `第 ${result.chapterIndex + 1} 章`}
+                    </div>
+                    <div style={{ fontSize: 12, color: '#a9b7c6', lineHeight: 1.6, wordBreak: 'break-word' }}>
+                      {result.snippetBefore}
+                      <mark style={{ background: 'rgba(0,240,255,0.35)', color: 'inherit', borderBottom: '2px solid rgba(0,240,255,0.8)' }}>{result.snippetMatch}</mark>
+                      {result.snippetAfter}
+                    </div>
+                  </div>
+                ))}
+                {searchResults.length > searchVisibleCount && (
+                  <button
+                    onClick={() => setSearchVisibleCount(c => c + 30)}
+                    style={{ width: '100%', padding: '8px 0', background: '#252526', border: 'none', color: '#a9b7c6', fontSize: 12, cursor: 'pointer' }}
+                  >
+                    加载更多（还有 {searchResults.length - searchVisibleCount} 处）
+                  </button>
+                )}
+              </div>
+            </>
+          )}
+
+          {/* ----- 划线笔记 ----- */}
+          {readerPanel === 'notes' && (
+            <>
+              <div style={{ display: 'flex', gap: 6, padding: '10px 12px', borderBottom: '1px solid #3c3c3c', flexShrink: 0 }}>
+                <button onClick={() => handleExportAnnotations('markdown')} disabled={annotations.length === 0} style={{
+                  flex: 1, padding: '6px 0', borderRadius: 4, background: '#007acc', border: 'none',
+                  color: '#ffffff', fontSize: 12, cursor: annotations.length === 0 ? 'not-allowed' : 'pointer',
+                  opacity: annotations.length === 0 ? 0.5 : 1,
+                }}>导出 Markdown</button>
+                <button onClick={() => handleExportAnnotations('txt')} disabled={annotations.length === 0} style={{
+                  flex: 1, padding: '6px 0', borderRadius: 4, background: '#1e1e1e',
+                  border: '1px solid #3c3c3c', color: '#a9b7c6', fontSize: 12,
+                  cursor: annotations.length === 0 ? 'not-allowed' : 'pointer',
+                  opacity: annotations.length === 0 ? 0.5 : 1,
+                }}>导出 TXT</button>
+              </div>
+              {annotationsMsg && (
+                <div style={{ padding: '6px 12px', fontSize: 11, color: '#d7ba7d', borderBottom: '1px solid #3c3c3c', wordBreak: 'break-all', flexShrink: 0 }}>
+                  {annotationsMsg}
+                </div>
+              )}
+              <div style={{ flex: 1, minHeight: 80, overflowY: 'auto' }}>
+                {annotations.length === 0 ? (
+                  <div style={{ padding: 28, textAlign: 'center', color: '#808080', fontSize: 12, lineHeight: 1.8 }}>
+                    还没有划线或批注。
+                    <div style={{ marginTop: 6, fontSize: 11 }}>在正文中选中文字，松开鼠标后选择颜色即可划线，批注可选。</div>
+                  </div>
+                ) : (
+                  [...annotations]
+                    .sort((a, b) => a.chapterIndex - b.chapterIndex || a.paraIndex - b.paraIndex || a.start - b.start)
+                    .map(item => {
+                      const color = getColorById(item.color)
+                      return (
+                        <div
+                          key={item.id}
+                          onClick={() => jumpToAnnotation(item)}
+                          style={{ padding: '9px 12px', borderBottom: '1px solid #3c3c3c', cursor: 'pointer', position: 'relative' }}
+                          onMouseEnter={e => e.currentTarget.style.background = '#3c3c3c'}
+                          onMouseLeave={e => e.currentTarget.style.background = 'transparent'}
+                        >
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 11, color: '#808080', marginBottom: 4 }}>
+                            <span style={{ width: 9, height: 9, borderRadius: 2, background: color.bg, border: `1px solid ${color.border}`, flexShrink: 0 }} />
+                            <span style={{ color: '#007acc' }}>
+                              {(chapters[item.chapterIndex] && chapters[item.chapterIndex].title) || `第 ${item.chapterIndex + 1} 章`}
+                            </span>
+                            <span style={{ marginLeft: 'auto' }}>
+                              {new Date(item.createdAt).toLocaleDateString('zh-CN')}
+                            </span>
+                          </div>
+                          <div style={{ fontSize: 12, color: '#a9b7c6', lineHeight: 1.6, paddingRight: 40, wordBreak: 'break-word' }}>
+                            {item.text || `第 ${item.start + 1}–${item.end} 字`}
+                          </div>
+                          {item.note && (
+                            <div style={{ marginTop: 4, fontSize: 11, color: '#d7ba7d', lineHeight: 1.6, paddingRight: 40, wordBreak: 'break-word' }}>
+                              批注：{item.note}
+                            </div>
+                          )}
+                          <button
+                            onClick={e => { e.stopPropagation(); handleDeleteAnnotation(item.id) }}
+                            style={{
+                              position: 'absolute', right: 10, top: 8, background: 'transparent',
+                              border: '1px solid #5a5a5a', color: '#808080', fontSize: 11,
+                              borderRadius: 2, padding: '1px 6px', cursor: 'pointer',
+                            }}
+                          >删除</button>
+                        </div>
+                      )
+                    })
+                )}
+              </div>
+            </>
+          )}
+
+          {/* ----- 语音朗读 ----- */}
+          {readerPanel === 'speech' && (
+            <div style={{ padding: 16, overflowY: 'auto' }}>
+              <div style={{ fontSize: 12, color: '#a9b7c6', marginBottom: 10 }}>
+                状态：<span style={{ color: speechState === 'speaking' ? '#4CAF50' : speechState === 'paused' ? '#d7ba7d' : '#808080' }}>
+                  {speechState === 'speaking' ? '朗读中' : speechState === 'paused' ? '已暂停' : '未开始'}
+                </span>
+              </div>
+              <div style={{ display: 'flex', gap: 8, marginBottom: 12 }}>
+                <button onClick={handleSpeechToggle} style={{
+                  flex: 1, padding: '8px 0', borderRadius: 4, border: 'none',
+                  background: speechState === 'speaking' ? '#d7ba7d' : '#007acc',
+                  color: speechState === 'speaking' ? '#1e1e1e' : '#ffffff', fontSize: 12, cursor: 'pointer',
+                }}>
+                  {speechState === 'speaking' ? '暂停' : speechState === 'paused' ? '继续' : '开始朗读'}
+                </button>
+                <button onClick={stopSpeech} disabled={speechState === 'idle'} style={{
+                  padding: '8px 14px', borderRadius: 4, background: '#1e1e1e',
+                  border: '1px solid #3c3c3c', color: '#a9b7c6', fontSize: 12,
+                  cursor: speechState === 'idle' ? 'not-allowed' : 'pointer',
+                  opacity: speechState === 'idle' ? 0.5 : 1,
+                }}>停止</button>
+              </div>
+
+              <label style={{ display: 'block', marginBottom: 6, fontSize: 12, color: '#a9b7c6' }}>语速</label>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 12 }}>
+                <input
+                  type="range" min="0.5" max="2" step="0.1"
+                  value={clampReaderNumber(readerSettings.speechRate, 0.5, 2, 1)}
+                  onChange={e => handleSpeechRateChange(Number(e.target.value))}
+                  style={{ flex: 1, accentColor: '#007acc' }}
+                />
+                <span style={{ fontSize: 12, color: '#007acc', fontFamily: 'monospace', minWidth: 42, textAlign: 'right' }}>
+                  {clampReaderNumber(readerSettings.speechRate, 0.5, 2, 1).toFixed(1)}x
+                </span>
+              </div>
+
+              {speechError && (
+                <div style={{
+                  padding: '8px 10px', borderRadius: 4, marginBottom: 10,
+                  background: 'rgba(255, 120, 80, 0.12)', border: '1px solid rgba(255, 120, 80, 0.35)',
+                  color: '#e8a08a', fontSize: 11, lineHeight: 1.7,
+                }}>{speechError}</div>
+              )}
+
+              <div style={{ fontSize: 11, color: '#808080', lineHeight: 1.8 }}>
+                · 使用系统 TTS（Web Speech API），不联网、不读取云端内容。
+                <br />
+                · 从当前页起始段落开始朗读，读完自动续读下一章。
+                <br />
+                · 朗读时正文会高亮当前段落，分页模式会自动翻到对应页。
+                <br />
+                · 系统没有可用语音时会在这里给出提示。
+              </div>
+            </div>
+          )}
+
+          {/* ----- 阅读统计 ----- */}
+          {readerPanel === 'stats' && (
+            <div style={{ padding: 16, overflowY: 'auto' }}>
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8, marginBottom: 12 }}>
+                {[
+                  { label: '今日阅读', value: formatDuration(computeTodaySeconds(stats)) },
+                  { label: '累计阅读', value: formatDuration(stats.totalSeconds) },
+                  { label: '累计字数', value: formatChars(stats.totalChars) },
+                  { label: '连续天数', value: `${computeStreak(stats)} 天` },
+                ].map(item => (
+                  <div key={item.label} style={{ padding: '10px 12px', background: '#252526', border: '1px solid #3c3c3c', borderRadius: 4 }}>
+                    <div style={{ fontSize: 11, color: '#808080', marginBottom: 4 }}>{item.label}</div>
+                    <div style={{ fontSize: 15, color: '#007acc', fontFamily: 'monospace' }}>{item.value}</div>
+                  </div>
+                ))}
+              </div>
+
+              <div style={{ marginBottom: 12 }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11, color: '#808080', marginBottom: 5 }}>
+                  <span>本书完成度</span>
+                  <span style={{ color: '#007acc', fontFamily: 'monospace' }}>{Math.round(totalProgress)}%</span>
+                </div>
+                <div style={{ height: 6, background: '#1e1e1e', borderRadius: 3, overflow: 'hidden' }}>
+                  <div style={{ width: `${Math.round(totalProgress)}%`, height: '100%', background: '#007acc', borderRadius: 3 }} />
+                </div>
+                <div style={{ marginTop: 6, fontSize: 11, color: '#808080' }}>
+                  本书累计阅读字数：{formatChars((stats.bookChars && stats.bookChars[novelId]) || 0)}
+                </div>
+              </div>
+
+              <div style={{ fontSize: 11, color: '#808080', lineHeight: 1.8, marginBottom: 12 }}>
+                · 仅统计前台可见且 2 分钟内有操作的时段，开着窗口不读不计时。
+                <br />
+                · 数据保存在本机 localStorage，可随时清空。
+              </div>
+
+              <button onClick={handleClearStats} style={{
+                width: '100%', padding: '8px 0', borderRadius: 4,
+                background: 'rgba(200, 60, 60, 0.15)', border: '1px solid rgba(200, 60, 60, 0.45)',
+                color: '#e8a08a', fontSize: 12, cursor: 'pointer',
+              }}>清空阅读统计</button>
+            </div>
+          )}
+        </div>
+      )}
 
       {/* ===== 设置面板（右侧浮窗 320px） ===== */}
       {showSettings && (
@@ -2332,6 +3343,21 @@ export default function NovelReader() {
                 <span style={{ fontSize: 12, color: '#007acc', fontFamily: 'monospace', minWidth: 40, textAlign: 'right' }}>{localBrightness}%</span>
               </div>
               <div style={{ marginTop: 6, fontSize: 11, color: '#808080' }}>仅调暗阅读区，不影响设置面板</div>
+
+              <div style={{ marginTop: 12, paddingTop: 10, borderTop: '1px solid #3c3c3c' }}>
+                <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13, color: '#a9b7c6' }}>
+                  <input
+                    type="checkbox"
+                    checked={readerSettings.preventSleep !== false}
+                    onChange={e => handlePreventSleepToggle(e.target.checked)}
+                    style={{ accentColor: '#007acc' }}
+                  />
+                  阅读时防息屏
+                </label>
+                <div style={{ marginTop: 6, fontSize: 11, color: '#808080', lineHeight: 1.7 }}>
+                  默认开启：阅读页在前台时阻止屏幕休眠。离开阅读页、关闭窗口或切到后台会自动释放；长时间挂机会略增耗电。
+                </div>
+              </div>
             </div>
           </details>
 
@@ -2345,6 +3371,7 @@ export default function NovelReader() {
               <kbd style={{ display: 'inline-block', padding: '2px 6px', fontSize: 11, fontWeight: 600, color: '#a9b7c6', background: '#3c3c3c', border: '1px solid #5a5a5a', borderRadius: 4, fontFamily: 'monospace' }}>PageUp</kbd><span>上一页</span>
               <kbd style={{ display: 'inline-block', padding: '2px 6px', fontSize: 11, fontWeight: 600, color: '#a9b7c6', background: '#3c3c3c', border: '1px solid #5a5a5a', borderRadius: 4, fontFamily: 'monospace' }}>B</kbd><span>添加书签</span>
               <kbd style={{ display: 'inline-block', padding: '2px 6px', fontSize: 11, fontWeight: 600, color: '#a9b7c6', background: '#3c3c3c', border: '1px solid #5a5a5a', borderRadius: 4, fontFamily: 'monospace' }}>F11</kbd><span>全屏</span>
+              <kbd style={{ display: 'inline-block', padding: '2px 6px', fontSize: 11, fontWeight: 600, color: '#a9b7c6', background: '#3c3c3c', border: '1px solid #5a5a5a', borderRadius: 4, fontFamily: 'monospace' }}>Ctrl+F</kbd><span>整本书搜索</span>
               <kbd style={{ display: 'inline-block', padding: '2px 6px', fontSize: 11, fontWeight: 600, color: '#a9b7c6', background: '#3c3c3c', border: '1px solid #5a5a5a', borderRadius: 4, fontFamily: 'monospace' }}>Ctrl+Shift+C</kbd><span>代码伪装</span>
               <kbd style={{ display: 'inline-block', padding: '2px 6px', fontSize: 11, fontWeight: 600, color: '#a9b7c6', background: '#3c3c3c', border: '1px solid #5a5a5a', borderRadius: 4, fontFamily: 'monospace' }}>Ctrl+Shift+L</kbd><span>领导模式</span>
               <kbd style={{ display: 'inline-block', padding: '2px 6px', fontSize: 11, fontWeight: 600, color: '#a9b7c6', background: '#3c3c3c', border: '1px solid #5a5a5a', borderRadius: 4, fontFamily: 'monospace' }}>Esc</kbd><span>关闭面板/退出伪装</span>

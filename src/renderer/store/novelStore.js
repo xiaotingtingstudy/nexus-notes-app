@@ -191,6 +191,8 @@ const defaultReaderSettings = {
   bossMode: false,
   eyeCareMode: false,
   starfieldMode: false, // 星空背景模式
+  preventSleep: true, // 阅读页激活时阻止屏幕休眠（默认开启）
+  speechRate: 1, // 语音朗读语速 0.5-2.0
 }
 
 // ===== 主题预设（5 个完整主题，含羊皮纸） =====

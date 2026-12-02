@@ -102,6 +102,15 @@ export default function NovelShelf() {
   const { books, selectedBookId, addBook, removeBook, selectBook, isLoading, error } = useNovelStore()
 
   const [search, setSearch] = useState('')
+  // 书架排序：最近阅读 / 导入时间 / 书名，非法值回落到最近阅读
+  const [sortBy, setSortBy] = useState(() => {
+    try {
+      const saved = localStorage.getItem('nexus-notes-shelf-sort')
+      return ['recent', 'added', 'title'].includes(saved) ? saved : 'recent'
+    } catch {
+      return 'recent'
+    }
+  })
   const [importing, setImporting] = useState(false)
   const [importResult, setImportResult] = useState(null)
   const [dragOver, setDragOver] = useState(false)
@@ -127,22 +136,33 @@ export default function NovelShelf() {
     }
   }, [])
 
-  // 搜索过滤 + 按最后阅读时间排序（最后阅读的排最前，未阅读的按添加时间排后）
+  // 搜索过滤 + 排序（最近阅读 / 导入时间 / 书名）
   const filteredBooks = useMemo(() => {
     const q = search.trim().toLowerCase()
     const list = q
       ? books.filter(
-          b => b.title.toLowerCase().includes(q) || b.author.toLowerCase().includes(q)
+          b => String(b.title || '').toLowerCase().includes(q) || String(b.author || '').toLowerCase().includes(q)
         )
       : [...books]
     return list.sort((a, b) => {
+      if (sortBy === 'title') {
+        return String(a.title || '').localeCompare(String(b.title || ''), 'zh-CN')
+      }
+      if (sortBy === 'added') {
+        return new Date(b.addedAt || 0) - new Date(a.addedAt || 0)
+      }
       const ta = a.lastReadAt ? new Date(a.lastReadAt).getTime() : 0
       const tb = b.lastReadAt ? new Date(b.lastReadAt).getTime() : 0
       if (ta !== tb) return tb - ta
-      // 都未阅读时按添加时间降序
-      return new Date(b.addedAt) - new Date(a.addedAt)
+      return new Date(b.addedAt || 0) - new Date(a.addedAt || 0)
     })
-  }, [books, search])
+  }, [books, search, sortBy])
+
+  const handleSortChange = useCallback((value) => {
+    const normalized = ['recent', 'added', 'title'].includes(value) ? value : 'recent'
+    setSortBy(normalized)
+    try { localStorage.setItem('nexus-notes-shelf-sort', normalized) } catch {}
+  }, [])
 
   // 显示导入结果提示
   const showImportResult = useCallback((result) => {
@@ -429,6 +449,17 @@ export default function NovelShelf() {
             style={{ paddingLeft: 36 }}
           />
         </div>
+        <select
+          className="input"
+          value={sortBy}
+          onChange={e => handleSortChange(e.target.value)}
+          title="排序方式"
+          style={{ width: 'auto', flexShrink: 0, cursor: 'pointer', paddingRight: 28 }}
+        >
+          <option value="recent">最近阅读</option>
+          <option value="added">导入时间</option>
+          <option value="title">书名排序</option>
+        </select>
         <button
           className="btn"
           style={{ padding: '8px 16px', fontSize: 14, whiteSpace: 'nowrap' }}
@@ -715,14 +746,18 @@ export default function NovelShelf() {
               <BookOpenIcon size={32} />
             </div>
             <div className="heading" style={{ fontSize: 16, color: 'var(--fg)', marginBottom: 8 }}>
-              {search.trim() ? '未找到匹配的书籍' : '暂无书籍'}
+              {search.trim() ? `未找到「${search.trim()}」` : '暂无书籍'}
             </div>
             <div style={{ color: 'var(--muted-fg)', fontSize: 13, marginBottom: 20, maxWidth: 400, margin: '0 auto 20px' }}>
               {search.trim()
-                ? '尝试其他关键词搜索'
+                ? '没有匹配的书名或作者，试试更短的关键词，或清空搜索查看全部书籍。'
                 : '支持 TXT、EPUB、MOBI 格式，拖拽文件至此或点击下方按钮开始导入。'}
             </div>
-            {!search.trim() && (
+            {search.trim() ? (
+              <button className="btn" style={{ padding: '8px 20px' }} onClick={() => setSearch('')}>
+                清空搜索
+              </button>
+            ) : (
               <button className="btn btn-primary" style={{ padding: '8px 20px', fontWeight: 600 }} onClick={handleImport}>
                 <UploadIcon size={16} />
                 选择文件

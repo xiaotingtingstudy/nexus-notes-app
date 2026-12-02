@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, dialog, clipboard, Menu, shell } = require('electron')
+const { app, BrowserWindow, ipcMain, dialog, clipboard, Menu, shell, powerSaveBlocker } = require('electron')
 const path = require('path')
 const fs = require('fs')
 const fsPromises = require('fs/promises')
@@ -299,6 +299,61 @@ ipcMain.handle('novel-copy-chapter', (event, payload = {}) => {
     return { success: false, error: err.message }
   }
 })
+
+// 导出划线/批注到用户选择的文件（另存为对话框）
+ipcMain.handle('novel-export-text', async (event, payload = {}) => {
+  try {
+    const content = typeof payload.content === 'string' ? payload.content : ''
+    const defaultName = typeof payload.defaultName === 'string' && payload.defaultName
+      ? payload.defaultName
+      : 'NexusNotes-笔记.txt'
+    const isMarkdown = /\.md$/i.test(defaultName)
+    const result = await dialog.showSaveDialog({
+      title: '导出阅读笔记',
+      defaultPath: defaultName,
+      filters: isMarkdown
+        ? [{ name: 'Markdown', extensions: ['md'] }, { name: '文本文件', extensions: ['txt'] }]
+        : [{ name: '文本文件', extensions: ['txt'] }, { name: 'Markdown', extensions: ['md'] }],
+    })
+    if (result.canceled || !result.filePath) return { success: false, canceled: true }
+    await fsPromises.writeFile(result.filePath, content, 'utf-8')
+    return { success: true, path: result.filePath }
+  } catch (err) {
+    return { success: false, error: err.message }
+  }
+})
+
+// ===== 阅读时防息屏 =====
+// 引用计数式管理，避免切换章节/重新渲染时误关；只阻止屏幕休眠，不阻止系统睡眠
+let powerSaveBlockerId = null
+
+ipcMain.handle('power-save-start', () => {
+  try {
+    if (powerSaveBlockerId !== null && powerSaveBlocker.isStarted(powerSaveBlockerId)) {
+      return { success: true, active: true }
+    }
+    powerSaveBlockerId = powerSaveBlocker.start('prevent-display-sleep')
+    return { success: true, active: true }
+  } catch (err) {
+    return { success: false, error: err.message }
+  }
+})
+
+ipcMain.handle('power-save-stop', () => {
+  try {
+    if (powerSaveBlockerId !== null && powerSaveBlocker.isStarted(powerSaveBlockerId)) {
+      powerSaveBlocker.stop(powerSaveBlockerId)
+    }
+    powerSaveBlockerId = null
+    return { success: true, active: false }
+  } catch (err) {
+    return { success: false, error: err.message }
+  }
+})
+
+ipcMain.handle('power-save-status', () => ({
+  active: powerSaveBlockerId !== null && powerSaveBlocker.isStarted(powerSaveBlockerId),
+}))
 
 // 构建 TXT 章节索引（使用缓存）
 ipcMain.handle('novel-build-index', async (event, filePath) => {

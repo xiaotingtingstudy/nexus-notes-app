@@ -86,6 +86,10 @@ export function normalizeReaderSettings(settings = {}) {
   base.brightness = clampReaderNumber(settings.brightness, 30, 100, 100)
   base.autoPageInterval = clampReaderNumber(settings.autoPageInterval, 5, 120, 30)
   base.autoPageEnabled = !!settings.autoPageEnabled
+  // 阅读时阻止屏幕休眠：默认开启，仅接受明确的布尔 false 才关闭
+  base.preventSleep = settings.preventSleep === undefined ? true : !!settings.preventSleep
+  // 语音朗读语速：0.5 - 2.0，缺省 1.0
+  base.speechRate = clampReaderNumber(settings.speechRate, 0.5, 2, 1)
   if (typeof settings.themeId !== 'string' || !settings.themeId) {
     base.themeId = 'darcula'
   }

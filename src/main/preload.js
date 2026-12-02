@@ -37,6 +37,15 @@ contextBridge.exposeInMainWorld('electronAPI', {
     readChapter: (filePath, start, end, encoding) => ipcRenderer.invoke('novel-read-chapter', filePath, start, end, encoding),
     // 复制整章（保留 HTML 排版）
     copyChapter: (payload) => ipcRenderer.invoke('novel-copy-chapter', payload),
+    // 导出文本/Markdown 到用户选择的路径
+    exportText: (payload) => ipcRenderer.invoke('novel-export-text', payload),
+  },
+
+  // 阅读时防息屏（powerSaveBlocker，按开关启停）
+  powerSave: {
+    start: () => ipcRenderer.invoke('power-save-start'),
+    stop: () => ipcRenderer.invoke('power-save-stop'),
+    status: () => ipcRenderer.invoke('power-save-status'),
   },
 
   // 网页阅读：独立窗口 + 独立会话，仅打开官方网页版（不抓取/不下载）
